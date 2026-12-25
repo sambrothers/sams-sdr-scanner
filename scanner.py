@@ -1388,8 +1388,12 @@ class Web(BaseHTTPRequestHandler):
             with lock:
                 if do == "learn":
                     learn[kind] = time.time() + LEARN if q.get("on") else 0
-                elif do == "claim" and q["key"] in (tires if kind == "tire" else bt):
-                    mine[kind][q["key"]] = str(q["name"]).strip()[:40] or "Unnamed"
+                elif do == "claim" and (q["key"] in (tires if kind == "tire" else bt) or q["key"] in mine[kind]):
+                    name = first = str(q["name"]).strip()[:40] or "Unnamed"
+                    taken, n = {v for k in mine for x, v in mine[k].items() if x != q["key"]}, 2
+                    while name in taken:             # history is kept by name, so every name has to be different
+                        name, n = f"{first} {n}", n + 1
+                    mine[kind][q["key"]] = name
                     save()
                 elif do == "forget":
                     mine[kind].pop(q["key"], None)
