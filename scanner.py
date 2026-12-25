@@ -49,12 +49,13 @@ except (OSError, ValueError):
     mine = {"tire": {}, "bt": {}}
 
 
+KEEPS = (5, 15, 30, 60, 1440, 10080)      # minutes. The last two are 1 day and 1 week
 # personal names on screen? minutes on screen? automatic downloads (off until you agree)? already warned?
 prefs = {"names": False, "keep": 60, "logos": False, "images": False, "warned_logos": False, "warned_images": False, "warned_own": False, "log": "warnings"}
 try:
     with open(os.path.join(HERE, "settings.json")) as f:
         p_ = json.load(f)
-    prefs.update({k: p_.get(k) is True for k in prefs if k not in ("keep", "log")}, log=p_.get("log") if p_.get("log") in ("off", "errors", "warnings", "normal", "everything") else "warnings", keep=p_.get("keep") if p_.get("keep") in (5, 15, 30, 60) else 60)
+    prefs.update({k: p_.get(k) is True for k in prefs if k not in ("keep", "log")}, log=p_.get("log") if p_.get("log") in ("off", "errors", "warnings", "normal", "everything") else "warnings", keep=p_.get("keep") if p_.get("keep") in KEEPS else 60)
 except (OSError, ValueError, AttributeError):
     pass
 FRESH = {"names": False, "keep": 60, "log": "warnings"}
@@ -107,6 +108,12 @@ def log_clear():
         if os.path.exists(f):
             os.remove(f)
     log_setup()
+
+
+def live_keep():
+    """Seconds that other people's devices stay on screen one by one. Never more than an hour:
+    a longer list would show when people come and go. For 1 day and 1 week, see earlier()."""
+    return min(prefs["keep"], 60) * 60
 
 
 def save_prefs():
@@ -592,6 +599,7 @@ def db():
     c.execute("CREATE TABLE IF NOT EXISTS my_bluetooth(ts REAL, name TEXT, event TEXT, dbm INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS my_signal(minute INTEGER, name TEXT, dbm INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS life_list(kind TEXT, label TEXT, first_day TEXT, most INTEGER, PRIMARY KEY(kind, label))")
+    c.execute("CREATE TABLE IF NOT EXISTS day_kinds(day TEXT, kind TEXT, label TEXT, maker TEXT, model TEXT, most INTEGER, PRIMARY KEY(day, kind, label, maker, model))")
     c.execute("CREATE TABLE IF NOT EXISTS types(minute INTEGER, kind TEXT, n INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS counts(minute INTEGER, bluetooth INTEGER, tire_signals INTEGER)")
     return c
@@ -877,13 +885,13 @@ def tidy():
                         if d["here"]:
                             d["here"] = False
                             record("INSERT INTO my_bluetooth VALUES(?,?,?,?)", (now, mine["bt"][mac], "left", d["dbm"]))
-                    elif now - d["seen"] > max(NEAR, prefs["keep"] * 60):
+                    elif now - d["seen"] > max(NEAR, live_keep()):
                         del bt[mac]
             for k, t in list(tires.items()):
-                if k not in mine["tire"] and now - t["seen"] > max(LEARN, prefs["keep"] * 60):
+                if k not in mine["tire"] and now - t["seen"] > max(LEARN, live_keep()):
                     del tires[k]
             for k, x in list(air.items()):
-                if now - x["seen"] > prefs["keep"] * 60:
+                if now - x["seen"] > live_keep():
                     del air[k]
             m = int(now // 60)
             n = sum(now - d["seen"] <= NEAR for d in bt.values())
@@ -891,6 +899,7 @@ def tidy():
                 if minutes:
                     record("INSERT INTO counts VALUES(?,?,?)", tuple(minutes[-1][:3]))
                 life_list(now)
+                note_kinds(now)
                 kinds = collections.Counter(x["group"] for x in everything(now))
                 for g, n_ in kinds.items():
                     record("INSERT INTO types VALUES(?,?,?)", (m, g, n_))
@@ -907,6 +916,34 @@ def tidy():
             if rec and now >= rec["end"]:
                 rec_stop()
         time.sleep(2)
+
+
+def day(now, back=0):
+    return time.strftime("%Y-%m-%d", time.localtime(now - back * 86400))
+
+
+def note_kinds(now):
+    """For the 1 day and 1 week views: which kinds and models were around on each day. No names, IDs or times of day."""
+    c = db()
+    try:
+        with c:
+            if prefs["keep"] <= 60:
+                c.execute("DELETE FROM day_kinds")
+                return
+            c.execute("DELETE FROM day_kinds WHERE day < ?", (day(now, 7),))
+            for k, n in collections.Counter((x["group"], x["label"], x.get("brand") or "", x.get("model") or "") for x in everything(now) if not x["mine"]).items():
+                c.execute("INSERT INTO day_kinds VALUES(?,?,?,?,?,?) ON CONFLICT(day, kind, label, maker, model) DO UPDATE SET most=max(most, excluded.most)", (day(now), *k, n))
+    finally:
+        c.close()
+
+
+def earlier(now, shown):
+    """Kinds heard in the last day or week that aren't in the live list."""
+    if prefs["keep"] <= 60:
+        return []
+    live = {(x["group"], x["label"], x.get("brand") or "", x.get("model") or "") for x in shown}
+    found = rows("SELECT kind, label, maker, model, max(day), max(most) FROM day_kinds WHERE day >= ? GROUP BY kind, label, maker, model", (day(now, 1 if prefs["keep"] == 1440 else 7),))
+    return [dict(zip(("group", "label", "maker", "model", "day", "most"), r)) for r in found if r[:4] not in live]
 
 
 def life_list(now=None):
@@ -959,7 +996,7 @@ def erase(everything_too):
     try:
         c.execute("PRAGMA secure_delete=ON")       # overwrite the old data, don't just forget where it was
         with c:
-            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_bluetooth", "life_list"):
+            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_bluetooth", "life_list", "day_kinds"):
                 c.execute(f"DELETE FROM {t}")
         c.execute("VACUUM")
     finally:
@@ -1059,7 +1096,7 @@ def snapshot():
         near = {k: d for k, d in bt.items() if now - d["seen"] <= NEAR}
         out = {"build": int(os.path.getmtime(os.path.join(HERE, "scanner.html"))), "cats": classify.titles(), "map": os.path.exists(os.path.join(HERE, "..", "security-map", "security.py")), "rec": dict(rec), "hits": collections.Counter(b for t, b in hits if now - t < 3600), "now": now, "up": now - start, "radio": radio, "blue": {k: blue[k] for k in ("on", "error")}, "count": count,
                "minutes": list(minutes), "learn": {k: max(0, v - now) for k, v in learn.items()},
-               "life": life, "prefs": prefs, "all": everything(now, prefs["keep"] * 60), "bands": bands_on,
+               "life": life, "prefs": prefs, "all": everything(now, live_keep()), "bands": bands_on,
                "others": sum(k not in mine["bt"] for k in near),
                "tires": [{"key": k, "name": n, **tires.get(k, {})} for k, n in mine["tire"].items()],
                "pics": {"logos": len(logo_names), "judge": bool(Image), "found": sum("neat" in v or "mine" in v for k, v in products.items() if not k.startswith("logo:")), "stamp": pics_changed(), "resting": max(0, resting["until"] - now), **image_job}, "log": {"level": prefs["log"], "errors": trouble_count["error"], "warnings": trouble_count["warning"]}, "credits": {k: v for k, v in products.items() if "title" in v},
@@ -1067,6 +1104,7 @@ def snapshot():
                        **look(bt.get(k, {}).get("name") or n, bt.get(k, {}).get("label", ""), bt.get(k, {}).get("maker", ""), bt.get(k, {}).get("group") or "unknown"), "dbm": bt.get(k, {}).get("dbm"), "seen": bt.get(k, {}).get("seen", 0),
                        "here": k in near, "maker": bt.get(k, {}).get("maker", ""), "label": bt.get(k, {}).get("label", ""), "rot": bool(bt.get(k, {}).get("rot")),
                        "n": bt.get(k, {}).get("n", 0), "facts": bt.get(k, {}).get("facts", []), "hist": [[int(now // 60) - a, b] for a, b in bt.get(k, {}).get("hist", ())]} for k, n in mine["bt"].items()]}
+        out["earlier"] = earlier(now, out["all"])
         if learn["tire"] > now:           # only sensors heard since you pressed the button
             t0 = learn["tire"] - LEARN
             out["pickTires"] = sorted(({"key": k, **t} for k, t in tires.items() if k not in mine["tire"] and t["seen"] >= t0),
@@ -1181,8 +1219,9 @@ class Web(BaseHTTPRequestHandler):
                             if prefs[k] and k != "names":
                                 prefs["warned_" + k] = True
                     wake.set()
-                    if q.get("keep") in (5, 15, 30, 60):
+                    if q.get("keep") in KEEPS:
                         prefs["keep"] = q["keep"]
+                        note_kinds(time.time())
                     if q.get("log") in LEVELS:
                         prefs["log"] = q["log"]
                         LOG.setLevel(LEVELS[q["log"]])
