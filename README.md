@@ -60,14 +60,16 @@ bash install.sh
 python3 scanner.py
 ```
 
-The page opens at <http://localhost:8092>. Press Ctrl+C in the terminal to stop.
+It prints its address and opens the page in your browser, normally at <http://localhost:8092>. If another program is using that port, it picks a free one and tells you. Press Ctrl+C in the terminal to stop.
 
 | Option | What it does |
 |---|---|
+| `--port 9000` | Use a port you choose |
 | `--no-radio` | Bluetooth only, for when you have no dongle |
 | `--no-bluetooth` | Radio only |
 | `--bands 315,433` | Listen only on these bands. Choose from 315, 345, 433 and 915 |
 | `--no-browser` | Don't open the page automatically |
+| `--help` | List these options |
 
 The dongle listens to one band at a time, 20 seconds each. Fewer bands means fewer missed signals.
 

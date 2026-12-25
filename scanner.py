@@ -4,15 +4,16 @@ Copyright (C) 2026 Sam Brothers. Licensed under the GNU GPL, version 3 or later.
 
 Start: python3 scanner.py   Stop: Ctrl+C
 
-Shows http://localhost:8092. Tire sensors come from rtl_433, Bluetooth from bluetoothctl.
+Opens http://localhost:8092 in your browser. Tire sensors come from rtl_433, Bluetooth from bluetoothctl.
 You choose which ones are yours. Those get names and history (mine.json, scanner.db).
 Everyone else's are only counted: their IDs and names are never saved to disk.
 The page also shows everything heard in the last hour, grouped by type, then forgets it.
 Press Start on the page to record for as long as you choose. Outside a recording, no history is saved.
 Options: --bands 315,433,915   which bands to visit (315, 345, 433, 915). Fewer bands means fewer misses.
-         --no-radio    --no-bluetooth    --no-browser
+         --port 9000            use a different port (normally 8092)
+         --no-radio    --no-bluetooth    --no-browser    --help
 """
-import collections, csv, hashlib, html, io, json, logging, logging.handlers, os, pty, re, shutil, signal, sqlite3, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request, webbrowser
+import argparse, collections, csv, hashlib, html, io, json, logging, logging.handlers, os, pty, re, shutil, signal, sqlite3, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request, webbrowser
 import classify
 try:
     from PIL import Image, ImageChops
@@ -1300,20 +1301,59 @@ class Server(ThreadingHTTPServer):
             tell("error", f"Page request failed: {''.join(traceback.format_exception(e))[-900:]}")
 
 
+def options():
+    p = argparse.ArgumentParser(description="Sam's SDR Scanner: see the Bluetooth and radio devices around you, live, in your browser.")
+    p.add_argument("--port", type=int, metavar="N", help=f"port for the page, 1024 to 65535 (normally {PORT})")
+    p.add_argument("--bands", default="315,433,915", metavar="LIST", help="radio bands to visit: any of 315,345,433,915 (normally 315,433,915)")
+    p.add_argument("--no-radio", action="store_true", help="Bluetooth only")
+    p.add_argument("--no-bluetooth", action="store_true", help="radio only")
+    p.add_argument("--no-browser", action="store_true", help="don't open the page automatically")
+    a = p.parse_args()
+    if a.port is not None and not 1024 <= a.port <= 65535:
+        p.error("choose a port from 1024 to 65535")
+    bad = [b for b in a.bands.split(",") if b not in BANDS]
+    if bad:
+        p.error("choose from these bands: 315,345,433,915")
+    return a
+
+
+def ours(port):
+    """Is this scanner already running on that port?"""
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://localhost:{port}/", timeout=3) as r:
+            return "<title>Sam’s SDR Scanner</title>" in r.read(2000).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return False
+
+
+def open_port(wanted):
+    """The server and its port. Without a choice from you, a busy port just means trying another."""
+    for port in [wanted] if wanted else [PORT, *range(8100, 8111)]:
+        try:
+            return Server(("127.0.0.1", port), Web), port
+        except OSError:
+            if ours(port):
+                return None, port
+            if wanted:
+                sys.exit(f"Port {port} is in use by another program. Try a different one, such as --port {port + 1 if port < 65535 else 9000}")
+            print(f"Port {port} is in use by another program. Trying another.", flush=True)
+    sys.exit("Couldn't find a free port. Choose one with --port, such as --port 9000")
+
+
 def main():
     global stopping
+    a = options()
     log_setup()
     threading.excepthook = lambda a: tell("error", f"{a.thread.name if a.thread else 'A part'} stopped working: {''.join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback))[-900:]}")
-    try:
-        srv = Server(("127.0.0.1", PORT), Web)
-    except OSError:
-        sys.exit(f"Port {PORT} is busy. Is this already running?")
+    srv, port = open_port(a.port)
+    url = f"http://localhost:{port}"
+    if not srv:
+        print(f"The scanner is already running. Open this in your browser:\n\n    {url}\n", flush=True)
+        if not a.no_browser:
+            webbrowser.open(url)
+        return
     srv.daemon_threads = True
-    a = sys.argv
-    want = a[a.index("--bands") + 1] if "--bands" in a[:-1] else "315,433,915"
-    bands_on.extend(b for b in BANDS if b in want.split(","))
-    if not bands_on:
-        sys.exit("Choose from these bands: 315,345,433,915")
+    bands_on.extend(b for b in BANDS if b in a.bands.split(","))
     life_list()
     find_logos()
     load_products()
@@ -1323,23 +1363,23 @@ def main():
         if old[0]:
             log("INSERT INTO recordings(name, start, planned, stop) VALUES(?,?,?,?)", ("First run", old[0] * 60, old[1] * 60 + 59, old[1] * 60 + 59))
     rec_resume()
-    if "--no-radio" in a:
+    if a.no_radio:
         radio["error"] = "Radio is switched off for this run."
     else:
         threading.Thread(target=radio_loop, args=(bands_on,), daemon=True).start()
-    if "--no-bluetooth" in a:
+    if a.no_bluetooth:
         blue["error"] = "Bluetooth is switched off for this run."
     else:
         threading.Thread(target=blue_loop, daemon=True).start()
         threading.Thread(target=detail_loop, daemon=True).start()
     threading.Thread(target=tidy, daemon=True).start()
     threading.Thread(target=image_loop, daemon=True).start()
-    LOG.info("Started, listening on " + ", ".join(bands_on) + " MHz")
+    LOG.info(f"Started on port {port}, listening on " + ", ".join(bands_on) + " MHz")
     if not Image:
         tell("warning", "python3-pil isn't installed, so photos from Wikimedia can't be checked and are skipped")
-    print(f"Sam's SDR Scanner: http://localhost:{PORT}\nPress Ctrl+C to stop.")
-    if "--no-browser" not in a:
-        threading.Timer(1, webbrowser.open, [f"http://localhost:{PORT}"]).start()
+    print(f"\nSam's SDR Scanner is running. {'Open this in' if a.no_browser else 'Opening'} your browser:\n\n    {url}\n\nPress Ctrl+C to stop.", flush=True)
+    if not a.no_browser:
+        threading.Timer(1, webbrowser.open, [url]).start()
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
         srv.serve_forever()
