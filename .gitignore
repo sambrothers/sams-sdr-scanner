@@ -4,6 +4,7 @@ settings.json
 my_categories.json
 makers.json
 scanner.db*
+session.db*
 app.log*
 logos/
 photos/

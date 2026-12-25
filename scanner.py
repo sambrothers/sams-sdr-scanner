@@ -19,6 +19,7 @@ try:
     from PIL import Image, ImageChops
 except ImportError:                      # only needed to judge how clean a photo's background is
     Image = None
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,6 +42,7 @@ minutes = collections.deque(maxlen=180)  # [minute, bluetooth count, tire signal
 hits = collections.deque(maxlen=20000)   # (time, band) of each radio signal, for the last hour
 rec = {}                                 # the recording in progress: id, name, start, end
 MAX_HOURS = 30 * 24
+TEMP = 999999999                         # the number of a temporary session, which has its own database
 last_tire = collections.deque(maxlen=20)
 procs, stopping, bands_on = [], False, []
 try:
@@ -593,8 +595,17 @@ def save():
     os.replace(tmp, MINE)
 
 
-def db():
-    c = sqlite3.connect(os.path.join(HERE, "scanner.db"), timeout=10)
+SESSION = os.path.join(HERE, "session.db")
+
+
+def db(temp=False, create=False):
+    """The main database, or the temporary session's own. That one is only ever created by starting a session."""
+    if temp:
+        c = sqlite3.connect(f"{Path(SESSION).as_uri()}?mode={'rwc' if create else 'rw'}", uri=True, timeout=10)
+        if not create:
+            return c
+    else:
+        c = sqlite3.connect(os.path.join(HERE, "scanner.db"), timeout=10)
     c.execute("CREATE TABLE IF NOT EXISTS my_tires(ts REAL, name TEXT, psi REAL, temp_f REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS recordings(id INTEGER PRIMARY KEY, name TEXT, start REAL, planned REAL, stop REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS my_bluetooth(ts REAL, name TEXT, event TEXT, dbm INTEGER)")
@@ -606,8 +617,8 @@ def db():
     return c
 
 
-def log(sql, row):
-    c = db()
+def log(sql, row, temp=False):
+    c = db(temp)
     try:
         with c:
             c.execute(sql, row)
@@ -615,39 +626,73 @@ def log(sql, row):
         c.close()
 
 
+def check_session():
+    """If someone removes the temporary session's file by hand, the session is simply over."""
+    if rec.get("id") == TEMP and not os.path.exists(SESSION):
+        rec.clear()
+        tell("warning", "The temporary session's database was removed, so the session ended")
+
+
 def record(sql, row):
     """Saves history only while a recording is running."""
+    check_session()
     if rec and time.time() < rec["end"]:
-        log(sql, row)
+        log(sql, row, rec["id"] == TEMP)
 
 
-def rows(sql, args=()):
-    c = db()
+def drop_session():
+    """Deletes the temporary session's database. Blanks the file first, as far as the disk allows."""
+    try:
+        with open(SESSION, "r+b") as f:
+            left = os.path.getsize(SESSION)
+            while left > 0:
+                left -= f.write(bytes(min(left, 1 << 20)))
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError:
+        pass
+    for p in (SESSION, SESSION + "-journal"):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            tell("error", f"Couldn't delete the temporary session: {e.strerror}")
+
+
+def rows(sql, args=(), temp=False):
+    c = db(temp)
     try:
         return c.execute(sql, args).fetchall()
     finally:
         c.close()
 
 
-def rec_start(name, hours):
+def rec_start(name, hours, temp=False):
     now = time.time()
     hours = max(5 / 60, min(MAX_HOURS, float(hours)))
     rec_stop()
-    c = db()
+    if temp:
+        drop_session()
+    c = db(temp, temp)
     try:
         with c:
-            i = c.execute("INSERT INTO recordings(name, start, planned) VALUES(?,?,?)", (name, now, now + hours * 3600)).lastrowid
+            i = c.execute("INSERT INTO recordings(id, name, start, planned) VALUES(?,?,?,?)", (TEMP if temp else None, name, now, now + hours * 3600)).lastrowid
     finally:
         c.close()
     rec.update(id=i, name=name, start=now, end=now + hours * 3600)
-    LOG.info(f"Recording started for {hours:g} hours")
+    LOG.info(f"{'Temporary session' if temp else 'Recording'} started for {hours:g} hours")
     for mac in mine["bt"]:
         if bt.get(mac, {}).get("here"):
             record("INSERT INTO my_bluetooth VALUES(?,?,?,?)", (now, mine["bt"][mac], "arrived", bt[mac]["dbm"]))
 
 
 def rec_stop():
-    if rec:
+    if rec.get("id") == TEMP:
+        rec.clear()
+        drop_session()
+        LOG.info("Temporary session ended and deleted")
+    elif rec:
         log("UPDATE recordings SET stop=? WHERE id=?", (min(time.time(), rec["end"]), rec["id"]))
         rec.clear()
         LOG.info("Recording stopped")
@@ -656,6 +701,16 @@ def rec_stop():
 def rec_resume():
     """After a restart or power cut, carry on if there's time left. Otherwise close it."""
     now = time.time()
+    if os.path.exists(SESSION):
+        try:
+            i, name, a, b = rows("SELECT id, name, start, planned FROM recordings", temp=True)[0]
+        except (sqlite3.Error, IndexError):
+            b = 0
+        if b > now:
+            rec.update(id=i, name=name, start=a, end=b)
+        else:
+            drop_session()
+            LOG.info("Temporary session had ended, so it was deleted")
     for i, name, a, b in rows("SELECT id, name, start, planned FROM recordings WHERE stop IS NULL ORDER BY id"):
         if b > now and not rec:
             rec.update(id=i, name=name, start=a, end=b)
@@ -665,13 +720,16 @@ def rec_resume():
 
 def report(i):
     """Everything saved during one recording, added up."""
-    r = rows("SELECT name, start, planned, stop FROM recordings WHERE id=?", (i,))
+    if i == TEMP and rec.get("id") != TEMP:
+        return None
+    get = lambda sql, args=(): rows(sql, args, i == TEMP)
+    r = get("SELECT name, start, planned, stop FROM recordings WHERE id=?", (i,))
     if not r:
         return None
     name, a, planned, b = r[0]
     b = b or min(time.time(), planned)
     m = (int(a // 60), int(b // 60))
-    counts = rows("SELECT minute, bluetooth, tire_signals FROM counts WHERE minute BETWEEN ? AND ? ORDER BY minute", m)
+    counts = get("SELECT minute, bluetooth, tire_signals FROM counts WHERE minute BETWEEN ? AND ? ORDER BY minute", m)
     step = max(1, -(-(m[1] - m[0] + 1) // 240))
     buckets = collections.defaultdict(list)
     for t, n, _ in counts:
@@ -679,13 +737,13 @@ def report(i):
     line = [round(sum(buckets[k]) / len(buckets[k]), 1) if k in buckets else None for k in range((m[1] - m[0]) // step + 1)]
     logged = max(1, len(counts))
     own = []
-    for n, heard, avg, best in rows("SELECT name, COUNT(DISTINCT minute), AVG(dbm), MAX(dbm) FROM my_signal WHERE minute BETWEEN ? AND ? GROUP BY name ORDER BY 2 DESC", m):
-        on = {(t - m[0]) * 96 // (m[1] - m[0] + 1) for t, in rows("SELECT DISTINCT minute FROM my_signal WHERE name=? AND minute BETWEEN ? AND ?", (n, *m))}
-        left = rows("SELECT COUNT(*) FROM my_bluetooth WHERE name=? AND event='left' AND ts BETWEEN ? AND ?", (n, a, b))[0][0]
+    for n, heard, avg, best in get("SELECT name, COUNT(DISTINCT minute), AVG(dbm), MAX(dbm) FROM my_signal WHERE minute BETWEEN ? AND ? GROUP BY name ORDER BY 2 DESC", m):
+        on = {(t - m[0]) * 96 // (m[1] - m[0] + 1) for t, in get("SELECT DISTINCT minute FROM my_signal WHERE name=? AND minute BETWEEN ? AND ?", (n, *m))}
+        left = get("SELECT COUNT(*) FROM my_bluetooth WHERE name=? AND event='left' AND ts BETWEEN ? AND ?", (n, a, b))[0][0]
         own.append({"name": n, "pct": min(100, round(100 * heard / logged)), "avg": avg and round(avg), "best": best, "left": left, "strip": [k in on for k in range(96)]})
     wheels = [dict(zip(("name", "n", "low", "high", "cold", "hot"), x)) for x in
-              rows("SELECT name, COUNT(*), MIN(psi), MAX(psi), MIN(temp_f), MAX(temp_f) FROM my_tires WHERE ts BETWEEN ? AND ? GROUP BY name ORDER BY name", (a, b))]
-    kinds = [[k, round(tot / logged, 1), top] for k, tot, top in rows("SELECT kind, SUM(n), MAX(n) FROM types WHERE minute BETWEEN ? AND ? GROUP BY kind ORDER BY 2 DESC", m)]
+              get("SELECT name, COUNT(*), MIN(psi), MAX(psi), MIN(temp_f), MAX(temp_f) FROM my_tires WHERE ts BETWEEN ? AND ? GROUP BY name ORDER BY name", (a, b))]
+    kinds = [[k, round(tot / logged, 1), top] for k, tot, top in get("SELECT kind, SUM(n), MAX(n) FROM types WHERE minute BETWEEN ? AND ? GROUP BY kind ORDER BY 2 DESC", m)]
     ns = [n for _, n, _ in counts]
     return {"id": i, "cats": classify.titles(), "name": name, "start": a, "end": b, "running": rec.get("id") == i, "minutes": len(counts), "line": line, "step": step, "avg": round(sum(ns) / logged, 1), "most": max(ns, default=0),
             "least": min(ns, default=0), "tires": sum(t for *_, t in counts), "kinds": kinds, "own": own, "wheels": wheels}
@@ -696,15 +754,16 @@ def sheet(i):
     r = report(i)
     if not r:
         return None
+    get = lambda sql, args=(): rows(sql, args, i == TEMP)
     m = (int(r["start"] // 60), int(r["end"] // 60))
     kinds, names = [k for k, *_ in r["kinds"]], [o["name"] for o in r["own"]]
-    k_at = {(a, b): c for a, b, c in rows("SELECT minute, kind, n FROM types WHERE minute BETWEEN ? AND ?", m)}
-    s_at = {(a, b): c for a, b, c in rows("SELECT minute, name, dbm FROM my_signal WHERE minute BETWEEN ? AND ?", m)}
+    k_at = {(a, b): c for a, b, c in get("SELECT minute, kind, n FROM types WHERE minute BETWEEN ? AND ?", m)}
+    s_at = {(a, b): c for a, b, c in get("SELECT minute, name, dbm FROM my_signal WHERE minute BETWEEN ? AND ?", m)}
     f = io.StringIO()
     w = csv.writer(f)
     safe = lambda t: "'" + t if t[:1] in "=+-@" else t      # keeps a spreadsheet from running a name as a formula
     w.writerow(["time", "bluetooth", "tire_signals", *("kind_" + k for k in kinds), *(safe(n) + " (dBm)" for n in names)])
-    for t, n, q in rows("SELECT minute, bluetooth, tire_signals FROM counts WHERE minute BETWEEN ? AND ? ORDER BY minute", m):
+    for t, n, q in get("SELECT minute, bluetooth, tire_signals FROM counts WHERE minute BETWEEN ? AND ? ORDER BY minute", m):
         w.writerow([time.strftime("%Y-%m-%d %H:%M", time.localtime(t * 60)), n, q, *(k_at.get((t, k), 0) for k in kinds), *(s_at.get((t, x), "") for x in names)])
     return f.getvalue().encode()
 
@@ -880,6 +939,7 @@ def tidy():
         watch()
         now = time.time()
         with lock:
+            check_session()
             for mac, d in list(bt.items()):
                 if now - d["seen"] > NEAR:
                     if mac in mine["bt"]:
@@ -899,7 +959,7 @@ def tidy():
             if not minutes or minutes[-1][0] != m:
                 if minutes:
                     record("INSERT INTO counts VALUES(?,?,?)", tuple(minutes[-1][:3]))
-                life_list(now)
+                life_list(None if rec.get("id") == TEMP else now)      # a temporary session leaves nothing behind
                 note_kinds(now)
                 kinds = collections.Counter(x["group"] for x in everything(now))
                 for g, n_ in kinds.items():
@@ -925,13 +985,16 @@ def day(now, back=0):
 
 def note_kinds(now):
     """For the 1 day and 1 week views: which kinds and models were around on each day. No names, IDs or times of day."""
-    c = db()
+    temp = rec.get("id") == TEMP
+    if prefs["keep"] <= 60:
+        log("DELETE FROM day_kinds", ())
+        if not temp:
+            return
+    c = db(temp)
     try:
         with c:
-            if prefs["keep"] <= 60:
-                c.execute("DELETE FROM day_kinds")
-                return
-            c.execute("DELETE FROM day_kinds WHERE day < ?", (day(now, 7),))
+            if not temp:
+                c.execute("DELETE FROM day_kinds WHERE day < ?", (day(now, 7),))
             for k, n in collections.Counter((x["group"], x["label"], x.get("brand") or "", x.get("model") or "") for x in everything(now) if not x["mine"]).items():
                 c.execute("INSERT INTO day_kinds VALUES(?,?,?,?,?,?) ON CONFLICT(day, kind, label, maker, model) DO UPDATE SET most=max(most, excluded.most)", (day(now), *k, n))
     finally:
@@ -943,7 +1006,12 @@ def earlier(now, shown):
     if prefs["keep"] <= 60:
         return []
     live = {(x["group"], x["label"], x.get("brand") or "", x.get("model") or "") for x in shown}
-    found = rows("SELECT kind, label, maker, model, max(day), max(most) FROM day_kinds WHERE day >= ? GROUP BY kind, label, maker, model", (day(now, 1 if prefs["keep"] == 1440 else 7),))
+    found = {}
+    for temp in (False, True) if rec.get("id") == TEMP else (False,):
+        for r in rows("SELECT kind, label, maker, model, max(day), max(most) FROM day_kinds WHERE day >= ? GROUP BY kind, label, maker, model", (day(now, 1 if prefs["keep"] == 1440 else 7),), temp):
+            was = found.get(r[:4], ("", 0))
+            found[r[:4]] = (max(was[0], r[4]), max(was[1], r[5]))
+    found = [(*k, *v) for k, v in found.items()]
     return [dict(zip(("group", "label", "maker", "model", "day", "most"), r)) for r in found if r[:4] not in live]
 
 
@@ -992,6 +1060,7 @@ STANDARD = {"1800": "basic info", "1801": "basic info", "180a": "device informat
 def erase(everything_too):
     """Clears the logs. With everything_too, also your devices, settings, categories and pictures, as if new."""
     rec.clear()
+    drop_session()
     log_clear()
     c = db()
     try:
@@ -1094,6 +1163,7 @@ def resort():
 def snapshot():
     now = time.time()
     with lock:
+        check_session()
         near = {k: d for k, d in bt.items() if now - d["seen"] <= NEAR}
         out = {"build": int(os.path.getmtime(os.path.join(HERE, "scanner.html"))), "cats": classify.titles(), "map": os.path.exists(os.path.join(HERE, "..", "security-map", "security.py")), "rec": dict(rec), "hits": collections.Counter(b for t, b in hits if now - t < 3600), "now": now, "up": now - start, "radio": radio, "blue": {k: blue[k] for k in ("on", "error")}, "count": count,
                "minutes": list(minutes), "learn": {k: max(0, v - now) for k, v in learn.items()},
@@ -1147,13 +1217,21 @@ class Web(BaseHTTPRequestHandler):
                 self.reply(json.dumps([dict(zip(("id", "name", "start", "planned", "stop"), r)) for r in rows("SELECT * FROM recordings ORDER BY id DESC")]).encode())
         elif re.fullmatch(r"/(report|csv)/\d{1,9}", self.path):
             _, what, i = self.path.split("/")
-            r = report(int(i)) if what == "report" else sheet(int(i))
+            with lock:                             # so a temporary session can't end halfway through
+                r = report(int(i)) if what == "report" else sheet(int(i))
             if r is None:
                 self.send_error(404)
             elif what == "report":
                 self.reply(json.dumps(r).encode())
             else:
                 self.reply(r, "text/csv; charset=utf-8")
+        elif self.path == "/session.db":
+            with lock:
+                b = b""
+                if rec.get("id") == TEMP:
+                    with open(SESSION, "rb") as f:
+                        b = f.read()
+            self.reply(b, "application/vnd.sqlite3") if b else self.send_error(404)
         elif self.path == "/log":
             self.reply(json.dumps(log_lines()).encode())
         elif self.path == "/log.txt":
@@ -1245,7 +1323,7 @@ class Web(BaseHTTPRequestHandler):
             if kind == "rec":
                 with lock:
                     if do == "start":
-                        rec_start(str(q.get("name") or "").strip()[:60] or time.strftime("Recording, %b %-d"), q["hours"])
+                        rec_start(str(q.get("name") or "").strip()[:60] or time.strftime("Recording, %b %-d"), q["hours"], q.get("temp") is True)
                     elif do == "stop":
                         rec_stop()
                     elif do == "delete" and rec.get("id") != int(q["id"]):

@@ -77,6 +77,7 @@ The dongle listens to one band at a time, 20 seconds each. Fewer bands means few
 
 **Always on, with no setting to change it:**
 
+- A temporary session keeps its data in its own SQLite file, `session.db`, and deletes that file when the session ends. If the scanner is off at that moment, it's deleted the next time you start it. Pictures you've turned on and copies you've downloaded stay. The file is overwritten first, but SD cards and SSDs can still hold traces.
 - Other people's devices are never saved one by one. Recordings keep only totals, such as "12 phones." The 1 day and 1 week views list only the kinds and models heard on each day.
 - Other people's health devices and police equipment are shown only as "Personal device."
 - IDs of devices that aren't yours stay off the main list. While you're adding a device, you see the last few characters so you can pick the right one.
