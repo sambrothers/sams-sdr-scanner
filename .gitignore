@@ -1,0 +1,13 @@
+# Your own data. None of this belongs on GitHub.
+mine.json
+settings.json
+my_categories.json
+makers.json
+scanner.db*
+app.log*
+logos/
+photos/
+products/
+*.tmp
+__pycache__/
+*.pyc

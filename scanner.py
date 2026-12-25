@@ -1,0 +1,1321 @@
+#!/usr/bin/env python3
+"""Sam's SDR Scanner: a live view of the Bluetooth and radio devices around you.
+Copyright (C) 2026 Sam Brothers. Licensed under the GNU GPL, version 3 or later. It comes with no warranty.
+
+Start: python3 scanner.py   Stop: Ctrl+C
+
+Shows http://localhost:8092. Tire sensors come from rtl_433, Bluetooth from bluetoothctl.
+You choose which ones are yours. Those get names and history (mine.json, scanner.db).
+Everyone else's are only counted: their IDs and names are never saved to disk.
+The page also shows everything heard in the last hour, grouped by type, then forgets it.
+Press Start on the page to record for as long as you choose. Outside a recording, no history is saved.
+Options: --bands 315,433,915   which bands to visit (315, 345, 433, 915). Fewer bands means fewer misses.
+         --no-radio    --no-bluetooth    --no-browser
+"""
+import collections, csv, hashlib, html, io, json, logging, logging.handlers, os, pty, re, shutil, signal, sqlite3, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request, webbrowser
+import classify
+try:
+    from PIL import Image, ImageChops
+except ImportError:                      # only needed to judge how clean a photo's background is
+    Image = None
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PORT = 8092
+LEARN = 15 * 60          # how long the "which ones are mine?" lists stay open
+NEAR = 90                # seconds before a quiet Bluetooth gadget counts as gone
+MINE = os.path.join(HERE, "mine.json")
+lock = threading.RLock()
+start = time.time()
+radio = {"on": False, "error": "", "heard": 0}
+blue = {"on": False, "error": ""}
+tires, bt = {}, {}                       # live only, kept in memory
+learn = {"tire": 0, "bt": 0}             # learning is open until this time
+count = {"tires": 0, "meters": 0, "other": 0}
+life = []                                # kinds of things ever heard
+air = {}                                 # other radio signals, kept in memory for AIR seconds
+AIR = 60 * 60                            # how long things stay on screen
+BANDS = {"315": "315M", "345": "345M", "433": "433.92M", "915": "915M"}
+minutes = collections.deque(maxlen=180)  # [minute, bluetooth count, tire signals, {kind: count}]
+hits = collections.deque(maxlen=20000)   # (time, band) of each radio signal, for the last hour
+rec = {}                                 # the recording in progress: id, name, start, end
+MAX_HOURS = 30 * 24
+last_tire = collections.deque(maxlen=20)
+procs, stopping, bands_on = [], False, []
+try:
+    with open(MINE) as f:
+        mine = json.load(f)
+except (OSError, ValueError):
+    mine = {"tire": {}, "bt": {}}
+
+
+# personal names on screen? minutes on screen? automatic downloads (off until you agree)? already warned?
+prefs = {"names": False, "keep": 60, "logos": False, "images": False, "warned_logos": False, "warned_images": False, "warned_own": False, "log": "warnings"}
+try:
+    with open(os.path.join(HERE, "settings.json")) as f:
+        p_ = json.load(f)
+    prefs.update({k: p_.get(k) is True for k in prefs if k not in ("keep", "log")}, log=p_.get("log") if p_.get("log") in ("off", "errors", "warnings", "normal", "everything") else "warnings", keep=p_.get("keep") if p_.get("keep") in (5, 15, 30, 60) else 60)
+except (OSError, ValueError, AttributeError):
+    pass
+FRESH = {"names": False, "keep": 60, "log": "warnings"}
+
+# The program's own log: what went wrong, or everything it does. Never names or IDs of devices.
+LEVELS = {"off": 100, "errors": logging.ERROR, "warnings": logging.WARNING, "normal": logging.INFO, "everything": logging.DEBUG}
+LOG_FILE = os.path.join(HERE, "app.log")
+LOG, trouble_count = logging.getLogger("scanner"), collections.Counter()
+
+
+class Scrubbed(logging.Formatter):
+    """Blanks out anything that looks like a device ID, and keeps each entry on one line."""
+    def format(self, r):
+        t = re.sub(r"(?i)\b(?:[0-9a-f]{2}[:_-]){5}[0-9a-f]{2}\b", "[ID]", super().format(r))
+        return t.replace("\n", " | ")[:1500]
+
+
+def log_setup():
+    LOG.handlers.clear()
+    LOG.propagate = False
+    h = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=500_000, backupCount=1, encoding="utf-8", delay=True)
+    h.setFormatter(Scrubbed("%(asctime)s\t%(levelname)s\t%(message)s", "%Y-%m-%d %H:%M:%S"))
+    LOG.addHandler(h)
+    LOG.setLevel(LEVELS[prefs["log"]])
+
+
+def tell(level, text):
+    trouble_count[level] += level in ("error", "warning")
+    getattr(LOG, level)(text)
+
+
+def log_lines():
+    out = []
+    try:
+        with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
+            for ln in f.readlines()[-500:]:
+                p = ln.rstrip("\n").split("\t", 2)
+                if len(p) == 3:
+                    out.append(p)
+    except OSError:
+        pass
+    return out
+
+
+def log_clear():
+    trouble_count.clear()
+    for h in list(LOG.handlers):
+        h.close()
+    for f in (LOG_FILE, LOG_FILE + ".1"):
+        if os.path.exists(f):
+            os.remove(f)
+    log_setup()
+
+
+def save_prefs():
+    with open(os.path.join(HERE, "settings.json"), "w") as f:
+        json.dump(prefs, f)
+
+
+# Logos: first the simple-icons library, then Wikimedia Commons. Only the maker's name is sent.
+LOGO_URL = "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/{}.svg"
+LOGOS, PHOTOS = os.path.join(HERE, "logos"), os.path.join(HERE, "photos")
+logo_names = set()
+
+
+def picture(b):
+    return "image/png" if b[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg" if b[:3] == b"\xff\xd8\xff" else "image/webp" if b[:4] == b"RIFF" and b[8:12] == b"WEBP" else \
+        "image/svg+xml" if b.lstrip()[:5] in (b"<svg ", b"<?xml") else None
+
+
+def find_logos():
+    logo_names.clear()
+    if os.path.isdir(LOGOS):
+        logo_names.update(os.path.splitext(f)[0].lower() for f in os.listdir(LOGOS) if f.lower().endswith((".svg", ".png", ".jpg", ".webp")))
+
+
+# Product pictures: Icecat's open product catalog for exact models, then Wikimedia Commons.
+# Only a maker and a model or product line are ever sent, such as "LG OLED77C3AUA". Never a device's own name, ID or serial number.
+ICECAT = "https://live.icecat.biz/api?"
+ICECAT_USER = "openicecat-live"          # Icecat's public account. A free one of your own is better: icecat.com
+COMMONS = "https://commons.wikimedia.org/w/api.php?"
+AGENT = "SamsSDRScanner/1.0 (https://github.com/sambrothers/sams-sdr-scanner) python-urllib"
+PRODUCTS = os.path.join(HERE, "products")
+# product lines that are certain from what the device announces, even without a model number
+LINES = [(r"nest protect", "Nest Protect"), (r"nest thermostat", "Nest Thermostat"), (r"nest cam", "Nest Cam"), (r"nvidia shield", "NVIDIA Shield TV"), (r"apple watch", "Apple Watch"), (r"litter", "Litter-Robot"), (r"tile tracker", "Tile tracker"), (r"lametric", "LaMetric Time")]
+products = {}                            # key -> {"file", "title", "by", "license", "page"} or {"none": time}
+wake = threading.Event()
+image_job = {"error": "", "left": 0, "epoch": 0}
+
+
+def exact(group, label, maker, model):
+    """The real product this is, such as 'LG OLED77C3AUA' or 'Nest Protect'. Empty when it isn't certain."""
+    if group in ("health", "police", "personal"):
+        return ""
+    if model and maker:
+        return model if model.lower().startswith(maker.lower()) else f"{maker} {model}"
+    return next((line for pat, line in LINES if re.search(pat, label, re.I)), "")
+
+
+def load_products():
+    try:
+        with open(os.path.join(PRODUCTS, "credits.json"), encoding="utf-8") as f:
+            products.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+
+
+def save_products():
+    os.makedirs(PRODUCTS, exist_ok=True)
+    p = os.path.join(PRODUCTS, "credits.json")
+    with open(p + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(products, f, indent=1, ensure_ascii=False)
+    os.replace(p + ".tmp", p)
+
+
+def web(url, limit):
+    LOG.debug("Fetching " + url[:200])
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": AGENT}), timeout=20) as r:
+        return r.read(limit)
+
+
+class Busy(Exception):
+    """Wikimedia's search is overloaded. Leave it alone for a while: the makers' own sites still work."""
+
+
+resting = {"until": 0, "wait": 300}
+
+
+def commons(search, limit=10):
+    """Search results in order, each as (title, file type, picture address, credit)."""
+    if time.time() < resting["until"]:
+        raise Busy("Wikimedia Commons is overloaded")
+    for pause in (0, 5):                 # when it's busy it says so instead of answering: wait and ask once more
+        time.sleep(pause)
+        d = json.loads(web(COMMONS + urllib.parse.urlencode({
+        "action": "query", "format": "json", "generator": "search", "gsrnamespace": 6, "gsrlimit": limit, "gsrsearch": search, "prop": "imageinfo",
+        "iiprop": "url|mime|extmetadata", "iiextmetadatafilter": "LicenseShortName|Artist", "iiurlwidth": 330}), 2_000_000))
+        if "query" in d or "batchcomplete" in d:
+            resting["wait"] = 300
+            break
+    else:
+        why = str((d.get("error") or {}).get("code") or list(d))[:80]
+        resting["until"], mins = time.time() + resting["wait"], resting["wait"] // 60
+        resting["wait"] = min(3600, resting["wait"] * 2)
+        tell("warning", f"Wikimedia Commons said {why}. Leaving it alone for {mins} minutes.")
+        raise Busy(why)
+    out = []
+    for p in sorted(d.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 99)):
+        i, (title, _, ext) = (p.get("imageinfo") or [{}])[0], re.sub(r"^File:", "", p.get("title", "")).rpartition(".")
+        meta, url = i.get("extmetadata") or {}, i.get("thumburl", "")
+        lic = str((meta.get("LicenseShortName") or {}).get("value", ""))
+        if lic and re.match(r"https://(thumb|upload)\.wikimedia\.org/", url):
+            by = html.unescape(re.sub(r"<[^>]+>", "", str((meta.get("Artist") or {}).get("value", "")))).strip()
+            out.append((title, ext.lower(), url, {"title": title[:120], "by": " ".join(by.split())[:80] or "Unknown author", "license": lic[:40], "page": i.get("descriptionurl", "")}))
+    return out
+
+
+SKIP = re.compile(r"logo|store|building|headquarters|office\b|factory|advert|portrait|people|conference|sign\b|screenshot|map\b|museum|booth|packag|unbox|selfie|mirror|back|bottom|inside|teardown|circuit|\bboard|dot matrix|batter|damaged|diagram|patent|drawing|crash|broken|\bIFA\b|\bCES\b", re.I)
+
+
+def find_product(query):
+    """Photos whose title names the product, best first."""
+    words, found = [w for w in re.split(r"[^\w-]+", query.lower()) if len(w) > 1 or w.isdigit()], []
+    for title, _, url, credit in commons("filetype:bitmap " + query, 20):
+        score = sum(re.search(r"\b" + re.escape(w) + r"(s\b|\b)", title, re.I) is not None for w in words)
+        if score == len(words) and not SKIP.search(title):
+            found.append((len(title), url, credit))          # short titles are usually plain product shots
+    return [f[1:] for f in sorted(found, key=lambda f: f[0])][:8]
+
+
+def plain(im):
+    """How much of the photo's edge is white or see-through, from 0 to 1. Maker photos score near 1, snapshots near 0."""
+    im = im.convert("RGBA")
+    im.thumbnail((160, 160))
+    (w, h), px = im.size, im.load()
+    m = max(2, min(w, h) // 25)
+    edge = [px[x, y] for y in range(h) for x in range(w) if x < m or y < m or x >= w - m or y >= h - m]
+    return sum(a < 16 or min(r, g, b) >= 236 and max(r, g, b) - min(r, g, b) <= 12 for r, g, b, a in edge) / len(edge)
+
+
+def tidy_photo(b):
+    """(clean background?, the photo trimmed so the product fills it)"""
+    if not Image:
+        return False, b
+    im = Image.open(io.BytesIO(b))
+    im.thumbnail((1200, 1200))
+    if plain(im) < .8:
+        return False, b
+    im = im.convert("RGBA")
+    flat = Image.new("RGBA", im.size, "white")
+    flat.alpha_composite(im)
+    flat = flat.convert("RGB")
+    box = ImageChops.difference(flat, Image.new("RGB", flat.size, "white")).convert("L").point(lambda v: 255 if v > 24 else 0).getbbox()
+    if box:
+        flat = flat.crop(box)
+    flat.thumbnail((300, 300))
+    out = io.BytesIO()
+    flat.save(out, "PNG")
+    return True, out.getvalue()
+
+
+def find_logo(name):
+    """A maker's logo: the file title has to be the name, 'logo' and nothing else that matters. Newest wins."""
+    words, best = set(re.findall(r"\w+", name.lower())), None
+    for title, ext, url, credit in commons(" ".join("intitle:" + w for w in ["logo", *sorted(words)]), 20):
+        t = set(re.findall(r"[^\W_]+", title.lower()))
+        rest = {w for w in t - words if not re.fullmatch(r"logos?|\d+|black|white|blue|red|green|color|colour|notag|new|current|wordmark|brand|company|inc|corporation|corp|svg|the|of|full|vector", w)}
+        if words <= t and not rest:
+            year = max([int(y) for y in re.findall(r"(?:19|20)\d\d", title)] or [2015])
+            if not best or (year, ext == "svg") > best[0]:
+                best = ((year, ext == "svg"), url, credit)
+    return best and best[1:]
+
+
+# names that mean something else on their own
+FULL = {"August": "August Home", "Ring": "Ring Inc", "Tile": "Tile Inc", "Whisker": "Litter Robot"}
+KEEP_MISS = 7 * 86400                 # new products turn up, so look again after a week
+
+
+def missing(key, now):
+    """True if this hasn't been looked up yet, or came up empty a week ago. v 3: earlier misses don't count, there are more places to look now."""
+    p = products.get(key)
+    return not p or p.get("retry", now) < now or "title" in p and not key.startswith("logo:") and not p.get("neat") or "none" in p and (p.get("v") != 3 or now - p["none"] > KEEP_MISS)
+
+
+def store(folder, name, b):
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(b)
+
+
+EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/svg+xml": ".svg"}
+
+
+def get_logo(name, k):
+    try:
+        b = web(LOGO_URL.format(re.sub(r"[^a-z0-9]", "", name.lower())), 200_000)
+        if picture(b) == "image/svg+xml":
+            store(LOGOS, k + ".svg", b)
+            return {"logo": 1}
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+    hit = find_logo(FULL.get(name, name))
+    b = hit and web(hit[0], 3_000_000)
+    if b and picture(b) in EXT:
+        store(LOGOS, k + EXT[picture(b)], b)
+        return hit[1]
+
+
+def icecat(maker, model):
+    """The maker's own photo of this exact model, if the open catalog has it."""
+    codes = [model]
+    if maker == "Sony" and model.startswith(("WH-", "WF-")):
+        codes += [model.replace("-", "") + e for e in ("B.CE7", "S.CE7")]
+    for c in codes:
+        try:
+            d = json.loads(web(ICECAT + urllib.parse.urlencode({"lang": "EN", "shopname": ICECAT_USER, "Brand": maker, "ProductCode": c, "content": "title,image"}), 1_000_000)).get("data") or {}
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 403, 404):        # not in the catalog, or only for paying members
+                continue
+            raise
+        url = str((d.get("Image") or {}).get("Pic500x500") or "")
+        if url.startswith("https://images.icecat.biz/") and "/img/brand/" not in url:      # /brand/ is only a logo
+            return url, {"title": str(d.get("Title") or f"{maker} {c}")[:120], "by": maker, "license": "Open Icecat catalog", "page": "https://icecat.biz/"}
+
+
+# Makers whose own online store can be searched by product name
+STORES = {"Levoit": "levoit.com", "LaMetric": "store.lametric.com", "Notta": "shop.notta.ai/en-us", "Whisker": "www.litter-robot.com", "Etekcity": "etekcity.com", "Anker": "www.anker.com", "Wyze": "www.wyze.com"}
+# Exact models with a known product page
+PAGES = {"Govee H70C5": "https://us.govee.com/products/christmas-string-lights-2", "NVIDIA Shield TV": "https://www.nvidia.com/en-us/shield/shield-tv-pro/"}
+# What to show when a device doesn't say which model it is: a similar one, always marked as similar
+KINDS = {"lock": ("lock", "smart lock"), "garage": ("garage door opener", "garage door opener"), "camera": ("camera", "security camera"), "alarm": ("smoke detector", "smoke detector"), "light": ("lamp", "smart bulb"), "climate": ("thermostat", "thermostat"),
+         "appliance": ("appliance", "home appliances"), "tv": ("TV", "television set"), "audio": ("speaker", "bluetooth speaker"), "watch": ("watch", "smartwatch"), "phone": ("phone", "smartphone"), "computer": ("laptop", "laptop"),
+         "office": ("printer", "printer"), "vehicle": ("car", "electric car"), "tag": ("tracker", "key finder"), "weather": ("weather station", "weather station"), "tire": ("tire pressure sensor", "tire pressure sensor"), "remote": ("remote control", "remote control")}
+SPECIAL = [(r"^tesla", "Tesla Model 3", ""), (r"airplay|apple tv", "Apple TV 4K", ""), (r"apple phone|iphone", "iPhone 16", "smartphone"), (r"find my", "AirTag", "key finder"), (r"apple earbuds", "AirPods", "earbuds"), (r"plug|outlet", "", "smart plug"), (r"humidifier", "+humidifier", "humidifier"),
+           (r"recorder", "", "digital voice recorder"), (r"gas meter", "", "gas meter"), (r"water meter", "", "water meter"), (r"electric meter", "", "electricity meter"), (r"whoop|fitness", "", "fitness tracker"), (r"doorbell", "+doorbell", "video doorbell"), (r"led light strip", "", "LED strip"),
+           (r"clock", "", "digital clock"), (r"nest protect", "Nest Protect", "smoke detector"), (r"tile", "Tile tracker", "key finder"), (r"earbuds$", "+earbuds", "earbuds")]
+
+
+def similar(group, label, maker):
+    """Searches for a similar product: the same maker's first, then any typical one."""
+    if group in ("health", "police", "personal", "unknown", "nest") or label.endswith(" device") and "office" not in label:
+        return []
+    own, kind = KINDS.get(group, ("", ""))
+    own = f"{maker} {own}" if maker and own else ""
+    for pat, o, k in SPECIAL:
+        if re.search(pat, f"{maker} {label}", re.I):
+            own, kind = (f"{maker} {o[1:]}" if maker else "") if o.startswith("+") else o, k
+            break
+    return [q for q in dict.fromkeys((own, kind)) if q]
+
+
+def store_photo(maker, want, exactly):
+    """A product photo from the maker's own online store."""
+    if maker not in STORES:
+        return None
+    try:
+        d = json.loads(web(f"https://{STORES[maker]}/search/suggest.json?" + urllib.parse.urlencode({"q": want, "resources[type]": "product", "resources[limit]": 4}), 4_000_000))
+        for p in d["resources"]["results"]["products"]:
+            title, url = str(p.get("title") or ""), str(p.get("image") or "")
+            if url.startswith("https://cdn.shopify.com/") and not re.search(r"filter|refurb|replacement|bundle|case|cable| \+ ", title, re.I) and (not exactly or all(w in title.lower() for w in want.lower().split())):
+                return url + ("&" if "?" in url else "?") + "width=250", {"title": title[:120], "by": maker, "license": "from the maker's store", "page": f"https://{STORES[maker].split('/')[0]}/"}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None                      # this store is closed to us today: the other sources still count
+
+
+def page_photo(find):
+    """The main photo on a product's own page."""
+    if find not in PAGES:
+        return None
+    try:
+        m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', web(PAGES[find], 3_000_000).decode("utf-8", "replace"))
+        url = html.unescape(m[1]) if m else ""
+        url = "https:" + url if url.startswith("//") else url.replace("http://", "https://", 1)
+        if url.startswith("https://"):
+            return url, {"title": find, "by": find.split()[0], "license": "from the maker's site", "page": PAGES[find]}
+    except OSError:
+        return None
+
+
+FROM_MAKER = ("Open Icecat catalog", "from the maker's store", "from the maker's site")
+
+
+def get_product(q, k):
+    """The exact product if the device says what it is, otherwise a similar one, marked as similar."""
+    find, maker, model, is_exact, alike = q
+    tries = []
+    if is_exact:
+        tries += [lambda: icecat(maker, model) if model else None, lambda: page_photo(find), lambda: store_photo(maker, model or find, True), lambda: find_product(find)]
+    n = len(tries)
+    if maker in STORES and alike:
+        tries.append(lambda: store_photo(maker, alike[0].replace(maker, "").strip(), False))
+    tries += [lambda q=q: find_product(q) for q in alike if q != find]
+    trouble = None
+    for i, t in enumerate(tries):
+        try:
+            hits = t() or []
+            for url, credit in hits if isinstance(hits, list) else [hits]:
+                b = web(url, 8_000_000)
+                if picture(b) not in ("image/png", "image/jpeg", "image/webp"):
+                    continue
+                neat, b = tidy_photo(b)
+                if not neat and credit["license"] not in FROM_MAKER:
+                    time.sleep(.5)
+                    continue             # somebody's snapshot: keep looking
+                store(PRODUCTS, k, b)
+                credit = {**credit, "neat": True}
+                if i < n:
+                    return credit
+                return {**credit, "like": True, **({"retry": time.time() + 3600} if trouble and is_exact else {})}      # look for the exact one again later
+        except Exception as e:
+            trouble = e                  # try the next place, but remember it wasn't a real miss
+    if trouble:
+        raise trouble
+
+
+def pics_changed():
+    """So the page notices when you swap a picture."""
+    return int(max([v["mine"] for v in products.values() if "mine" in v], default=0))
+
+
+def set_picture(what, k, b):
+    """You chose a picture (or removed one). It replaces whatever was found and is never overwritten."""
+    if what == "logo":
+        for e in EXT.values():
+            if os.path.exists(os.path.join(LOGOS, k + e)):
+                os.remove(os.path.join(LOGOS, k + e))
+        if b:
+            store(LOGOS, k + EXT[picture(b)], b)
+        find_logos()
+        k = "logo:" + k
+    elif b:
+        store(PRODUCTS, k, b)
+    products[k] = {"mine": time.time()} if b else {"none": time.time() * 2, "v": 3}      # removed stays removed
+    save_products()
+
+
+MAKERS_URL = "https://raw.githubusercontent.com/NordicSemiconductor/bluetooth-numbers-database/master/v1/company_ids.json"
+
+
+def new_makers():
+    """Once a week, fetch the public list of Bluetooth companies, so brand-new makers get their name (and then their logo)."""
+    try:
+        if time.time() - os.path.getmtime(classify.NEWER) < 7 * 86400:
+            return
+    except OSError:
+        pass
+    rows_ = [{"code": int(r["code"]), "name": str(r["name"])} for r in json.loads(web(MAKERS_URL, 5_000_000))]
+    if len(rows_) < 3000:
+        raise ValueError("maker list looks incomplete")
+    with lock:
+        classify.add_makers(rows_)
+    with open(classify.NEWER, "w", encoding="utf-8") as f:
+        json.dump(rows_, f, ensure_ascii=False)
+
+
+def image_loop():
+    """Looks up one maker or one kind of product at a time, slowly, and only while a switch is on."""
+    later, failed = {}, 0                # what to retry, and when
+    while not stopping:
+        wake.wait(5)
+        wake.clear()
+        if prefs["logos"] and later.get("makers", 0) < time.time():
+            later["makers"] = time.time() + 86400
+            try:
+                new_makers()
+            except Exception as e:
+                tell("warning", f"Couldn't update the list of makers: {type(e).__name__} {e}")
+        with lock:
+            now, todo = time.time(), {}
+            for x in everything(now) if prefs["logos"] or prefs["images"] else ():
+                if prefs["logos"] and x.get("brand") and x["lk"] not in logo_names and x["group"] not in ("health", "police", "personal") and missing("logo:" + x["lk"], now):
+                    todo["logo:" + x["lk"]] = (get_logo, x["brand"], x["lk"])
+                if prefs["images"] and x.get("pk") and missing(x["pk"], now):
+                    alike = similar(x["group"], x["label"], x["brand"])
+                    if x["exact"] or alike:
+                        todo[x["pk"]] = (get_product, (x["find"], x["brand"], x["model"], x["exact"], alike), x["pk"])
+            todo = {k: v for k, v in todo.items() if later.get(k, 0) < now}
+        for i, (key, (fn, q, k)) in enumerate(sorted(todo.items(), key=lambda t: (t[0].startswith('logo:'), t[0]))):
+            if stopping or not prefs["logos" if fn is get_logo else "images"]:
+                continue
+            image_job["left"], epoch = len(todo) - i, image_job["epoch"]
+            try:
+                found = fn(q, k)
+                with lock:
+                    if image_job["epoch"] != epoch:      # everything was erased while this was downloading
+                        for folder, n in ((PRODUCTS, k), *((LOGOS, k + e) for e in EXT.values())):
+                            if os.path.exists(os.path.join(folder, n)):
+                                os.remove(os.path.join(folder, n))
+                        find_logos()
+                        break
+                    if "mine" not in products.get(key, {}):
+                        products[key] = found or {"none": time.time(), "v": 3}
+                    find_logos()
+                    save_products()
+                LOG.info(f"Picture for {key}: " + (found.get("title") or "found") if found else f"Picture for {key}: nothing clean enough or no match")
+                image_job["error"], failed = "", 0
+            except Busy:
+                later[key] = resting["until"] + 5
+            except Exception as e:                       # one bad answer must never stop the rest
+                failed += 1
+                later[key] = time.time() + 900
+                tell("warning", f"Picture for {key} failed: {type(e).__name__} {e} {getattr(e, 'url', '') or ''}")
+                if getattr(e, "code", 0) == 429 or failed >= 3:
+                    image_job.update(error="The picture sites are out of reach. Is this computer online? Trying again in 2 minutes.", left=0)
+                    wake.wait(120)
+                    break
+            time.sleep(3)
+        image_job["left"] = 0
+
+
+def photo_path(kind, key):
+    return os.path.join(PHOTOS, hashlib.sha256(f"{kind}:{key}".encode()).hexdigest()[:20])
+
+
+def look(name, label, maker, group):
+    b, l = classify.brand(name, label, maker)
+    m = classify.model(name, b)
+    e = exact(group, label, b, m)
+    k = classify.slug(e or f"{b} {label}") if group not in ("health", "police", "personal") and label != "Unknown Bluetooth" else ""
+    p = products.get(k, {})
+    return {"brand": b, "lk": l, "pk": k, "model": m, "exact": bool(e), "logo": l if l in logo_names else "", "like": bool(p.get("like")), "find": e or (label if not b or b.lower() in label.lower() else f"{b} {label}"), "img": k if "mine" in p or p.get("neat") and prefs["images"] else ""}
+
+
+def meter(r):
+    """Gas, water or electric. The reading itself is ignored: it can show if someone is home."""
+    t = str(r.get("MeterType") or r.get("meter_type") or "").lower()
+    e = r.get("ert_type", r.get("Type"))
+    if not t and isinstance(e, int):
+        e &= 15
+        t = "gas" if e in (0, 1, 2, 6, 9, 10, 12) else "water" if e in (3, 11, 13) else "electric" if e in (4, 5, 7, 8) else ""
+    m = str(r.get("model", ""))
+    if not t and re.search(r"R900|Badger|Orion|Sensus|Water", m, re.I):
+        t = "water"
+    if t or m.startswith(("SCM", "IDM", "ERT", "NetIDM")):
+        return next((k.capitalize() for k in ("gas", "water", "electric") if k in t), "Utility") + " meter"
+
+
+def radio_kind(r):
+    m = str(r.get("model", "Unknown"))
+    if meter(r):
+        return "meter", meter(r)
+    if re.search(r"remote|keyfob|key-fob|doorbell|chime|button|fan", m, re.I):
+        return "remote", "Remote control or doorbell"
+    if re.search(r"security|honeywell|dsc|simplisafe|interlogix|contact|motion|door", m, re.I) or "contact_open" in r:
+        return "alarm", "Alarm or door sensor"
+    if any(k in r for k in ("temperature_C", "temperature_F", "humidity", "wind_avg_km_h", "rain_mm")):
+        return "weather", "Weather or temperature sensor"
+    return "radio", "Other radio gadget"
+
+
+def details():
+    """Ask the Bluetooth service what each gadget says about itself."""
+    r = subprocess.run(["busctl", "--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
+                       capture_output=True, text=True, timeout=15)
+    if r.returncode:
+        return
+    for path, ifs in json.loads(r.stdout)["data"][0].items():
+        d = ifs.get("org.bluez.Device1")
+        if not d:
+            continue
+        with lock:
+            x = bt.get(d["Address"]["data"])
+            if x:
+                x["name"] = x["name"] or str((d.get("Name") or {}).get("data") or "")[:60]
+                x["group"], x["label"], x["maker"], x["sig"] = classify.classify(x["name"], d)
+                x["clue"] = classify.clue(d) if x["group"] in ("unknown", "nest", "smart") else ""
+                # random addresses that start 01 in binary are swapped every few minutes for privacy
+                x["rot"] = (d.get("AddressType") or {}).get("data") == "random" and int(d["Address"]["data"][:2], 16) >> 6 == 1
+                if d["Address"]["data"] in mine["bt"]:
+                    x["facts"] = facts(d, x)
+
+
+def detail_loop():
+    while not stopping:
+        time.sleep(4)
+        try:
+            details()
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError):
+            pass                          # types fall back to names
+
+
+def save():
+    tmp = MINE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(mine, f, indent=1)
+    os.replace(tmp, MINE)
+
+
+def db():
+    c = sqlite3.connect(os.path.join(HERE, "scanner.db"), timeout=10)
+    c.execute("CREATE TABLE IF NOT EXISTS my_tires(ts REAL, name TEXT, psi REAL, temp_f REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS recordings(id INTEGER PRIMARY KEY, name TEXT, start REAL, planned REAL, stop REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS my_bluetooth(ts REAL, name TEXT, event TEXT, dbm INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS my_signal(minute INTEGER, name TEXT, dbm INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS life_list(kind TEXT, label TEXT, first_day TEXT, most INTEGER, PRIMARY KEY(kind, label))")
+    c.execute("CREATE TABLE IF NOT EXISTS types(minute INTEGER, kind TEXT, n INTEGER)")
+    c.execute("CREATE TABLE IF NOT EXISTS counts(minute INTEGER, bluetooth INTEGER, tire_signals INTEGER)")
+    return c
+
+
+def log(sql, row):
+    c = db()
+    try:
+        with c:
+            c.execute(sql, row)
+    finally:
+        c.close()
+
+
+def record(sql, row):
+    """Saves history only while a recording is running."""
+    if rec and time.time() < rec["end"]:
+        log(sql, row)
+
+
+def rows(sql, args=()):
+    c = db()
+    try:
+        return c.execute(sql, args).fetchall()
+    finally:
+        c.close()
+
+
+def rec_start(name, hours):
+    now = time.time()
+    hours = max(5 / 60, min(MAX_HOURS, float(hours)))
+    rec_stop()
+    c = db()
+    try:
+        with c:
+            i = c.execute("INSERT INTO recordings(name, start, planned) VALUES(?,?,?)", (name, now, now + hours * 3600)).lastrowid
+    finally:
+        c.close()
+    rec.update(id=i, name=name, start=now, end=now + hours * 3600)
+    LOG.info(f"Recording started for {hours:g} hours")
+    for mac in mine["bt"]:
+        if bt.get(mac, {}).get("here"):
+            record("INSERT INTO my_bluetooth VALUES(?,?,?,?)", (now, mine["bt"][mac], "arrived", bt[mac]["dbm"]))
+
+
+def rec_stop():
+    if rec:
+        log("UPDATE recordings SET stop=? WHERE id=?", (min(time.time(), rec["end"]), rec["id"]))
+        rec.clear()
+        LOG.info("Recording stopped")
+
+
+def rec_resume():
+    """After a restart or power cut, carry on if there's time left. Otherwise close it."""
+    now = time.time()
+    for i, name, a, b in rows("SELECT id, name, start, planned FROM recordings WHERE stop IS NULL ORDER BY id"):
+        if b > now and not rec:
+            rec.update(id=i, name=name, start=a, end=b)
+        else:
+            log("UPDATE recordings SET stop=? WHERE id=?", (min(b, now), i))
+
+
+def report(i):
+    """Everything saved during one recording, added up."""
+    r = rows("SELECT name, start, planned, stop FROM recordings WHERE id=?", (i,))
+    if not r:
+        return None
+    name, a, planned, b = r[0]
+    b = b or min(time.time(), planned)
+    m = (int(a // 60), int(b // 60))
+    counts = rows("SELECT minute, bluetooth, tire_signals FROM counts WHERE minute BETWEEN ? AND ? ORDER BY minute", m)
+    step = max(1, -(-(m[1] - m[0] + 1) // 240))
+    buckets = collections.defaultdict(list)
+    for t, n, _ in counts:
+        buckets[(t - m[0]) // step].append(n)
+    line = [round(sum(buckets[k]) / len(buckets[k]), 1) if k in buckets else None for k in range((m[1] - m[0]) // step + 1)]
+    logged = max(1, len(counts))
+    own = []
+    for n, heard, avg, best in rows("SELECT name, COUNT(DISTINCT minute), AVG(dbm), MAX(dbm) FROM my_signal WHERE minute BETWEEN ? AND ? GROUP BY name ORDER BY 2 DESC", m):
+        on = {(t - m[0]) * 96 // (m[1] - m[0] + 1) for t, in rows("SELECT DISTINCT minute FROM my_signal WHERE name=? AND minute BETWEEN ? AND ?", (n, *m))}
+        left = rows("SELECT COUNT(*) FROM my_bluetooth WHERE name=? AND event='left' AND ts BETWEEN ? AND ?", (n, a, b))[0][0]
+        own.append({"name": n, "pct": min(100, round(100 * heard / logged)), "avg": avg and round(avg), "best": best, "left": left, "strip": [k in on for k in range(96)]})
+    wheels = [dict(zip(("name", "n", "low", "high", "cold", "hot"), x)) for x in
+              rows("SELECT name, COUNT(*), MIN(psi), MAX(psi), MIN(temp_f), MAX(temp_f) FROM my_tires WHERE ts BETWEEN ? AND ? GROUP BY name ORDER BY name", (a, b))]
+    kinds = [[k, round(tot / logged, 1), top] for k, tot, top in rows("SELECT kind, SUM(n), MAX(n) FROM types WHERE minute BETWEEN ? AND ? GROUP BY kind ORDER BY 2 DESC", m)]
+    ns = [n for _, n, _ in counts]
+    return {"id": i, "cats": classify.titles(), "name": name, "start": a, "end": b, "running": rec.get("id") == i, "minutes": len(counts), "line": line, "step": step, "avg": round(sum(ns) / logged, 1), "most": max(ns, default=0),
+            "least": min(ns, default=0), "tires": sum(t for *_, t in counts), "kinds": kinds, "own": own, "wheels": wheels}
+
+
+def sheet(i):
+    """The same recording as a spreadsheet, one row per minute."""
+    r = report(i)
+    if not r:
+        return None
+    m = (int(r["start"] // 60), int(r["end"] // 60))
+    kinds, names = [k for k, *_ in r["kinds"]], [o["name"] for o in r["own"]]
+    k_at = {(a, b): c for a, b, c in rows("SELECT minute, kind, n FROM types WHERE minute BETWEEN ? AND ?", m)}
+    s_at = {(a, b): c for a, b, c in rows("SELECT minute, name, dbm FROM my_signal WHERE minute BETWEEN ? AND ?", m)}
+    f = io.StringIO()
+    w = csv.writer(f)
+    safe = lambda t: "'" + t if t[:1] in "=+-@" else t      # keeps a spreadsheet from running a name as a formula
+    w.writerow(["time", "bluetooth", "tire_signals", *("kind_" + k for k in kinds), *(safe(n) + " (dBm)" for n in names)])
+    for t, n, q in rows("SELECT minute, bluetooth, tire_signals FROM counts WHERE minute BETWEEN ? AND ? ORDER BY minute", m):
+        w.writerow([time.strftime("%Y-%m-%d %H:%M", time.localtime(t * 60)), n, q, *(k_at.get((t, k), 0) for k in kinds), *(s_at.get((t, x), "") for x in names)])
+    return f.getvalue().encode()
+
+
+def band(r):
+    f = r.get("freq", r.get("freq1"))
+    return min(BANDS, key=lambda b: abs(int(b) - f)) if isinstance(f, (int, float)) else (bands_on[0] if len(bands_on) == 1 else "")
+
+
+def battery(r):
+    b = r.get("battery_ok")
+    return "" if b is None else "battery OK" if b else "battery low"
+
+
+def psi(r):
+    for k, m in (("pressure_PSI", 1), ("pressure_kPa", .1450377), ("pressure_bar", 14.50377)):
+        if isinstance(r.get(k), (int, float)):
+            return round(r[k] * m, 1)
+
+
+def on_radio(r):
+    now = time.time()
+    with lock:
+        radio["heard"] += 1
+        hits.append((now, band(r)))
+        if r.get("type") != "TPMS":
+            g, label = radio_kind(r)
+            count["meters" if g == "meter" else "other"] += 1
+            k = f"{r.get('model')}:{r.get('id', r.get('EndpointID', ''))}:{r.get('EndpointID', '')}:{r.get('channel', '')}"
+            air[k] = {"group": g, "label": label, "seen": now, "rssi": r.get("rssi"), "n": air.get(k, {}).get("n", 0) + 1,
+                      "band": band(r), "snr": r.get("snr"), "info": battery(r)}
+            return
+        key, p = f"{r.get('model')}:{r.get('id')}", psi(r)
+        t = r.get("temperature_C")
+        if t is None and isinstance(r.get("temperature_F"), (int, float)):
+            t = (r["temperature_F"] - 32) / 1.8
+        f = round(t * 1.8 + 32) if isinstance(t, (int, float)) else None
+        # two decoders sometimes read one transmission: count it once
+        twin = any(now - ts < 1.5 and k != key and q and p and abs(q - p) < 1 for ts, k, q in last_tire)
+        last_tire.append((now, key, p))
+        if key not in mine["tire"] and twin:
+            return
+        old = tires.get(key)
+        if not old or now - old["seen"] > 5:
+            count["tires"] += 1
+            if minutes:
+                minutes[-1][2] += 1
+            if key in mine["tire"] and p is not None:
+                record("INSERT INTO my_tires VALUES(?,?,?,?)", (now, mine["tire"][key], p, f))
+        tires[key] = {"psi": p, "temp": f, "seen": now, "rssi": r.get("rssi"), "n": (old["n"] if old else 0) + 1,
+                      "model": str(r.get("model")), "band": band(r), "snr": r.get("snr"), "info": battery(r)}
+
+
+def radio_loop(bands):
+    if not shutil.which("rtl_433"):
+        radio["error"] = "rtl_433 isn't installed."
+        return
+    f = [x for b in bands for x in ("-f", BANDS[b])] + (["-H", "20"] if len(bands) > 1 else []) + (["-s", "1024k"] if "915" in bands else [])
+    while not stopping:
+        p = subprocess.Popen(["rtl_433", "-d", "0", *f, "-M", "level", "-F", "json", "-F", "log"], text=True,
+                             errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        procs.append(p)
+        tail = collections.deque(maxlen=12)
+        threading.Thread(target=lambda: tail.extend(p.stderr), daemon=True).start()
+        up = threading.Timer(4, lambda: p.poll() is None and radio.update(on=True, error=""))
+        up.start()
+        for line in p.stdout:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and "model" in r:
+                on_radio(r)
+        up.cancel()
+        p.wait()
+        procs.remove(p)
+        why = " ".join(tail).lower()
+        radio.update(on=False, error="Another program is using the radio. Close Gqrx or the plane map." if "busy" in why or "claim" in why
+                     else "The radio isn't responding. Unplug the dongle, wait 5 seconds and plug it back in.")
+        for _ in range(15):
+            if stopping:
+                return
+            time.sleep(1)
+
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x09\x0b-\x1f]")
+DEV = re.compile(r"\[(NEW|CHG|DEL)\] Device ((?:[0-9A-F]{2}:){5}[0-9A-F]{2}) ?(.*)")
+
+
+def on_blue(line):
+    m = DEV.search(ANSI.sub("", line))
+    if not m:
+        return
+    what, mac, rest = m.groups()
+    now = time.time()
+    with lock:
+        d = bt.setdefault(mac, {"name": "", "dbm": None, "seen": 0, "here": False})
+        if what == "DEL":
+            return
+        d.setdefault("group", None)
+        r = re.match(r"RSSI: (?:0x[0-9a-f]+ )?\(?(-?\d+)\)?", rest)
+        if r:
+            d["dbm"] = int(r.group(1))
+            d["n"] = d.get("n", 0) + 1
+        elif rest.startswith("Name: ") or rest.startswith("Alias: "):
+            d["name"] = rest.split(": ", 1)[1].strip()[:60]
+        elif what == "NEW":
+            d["name"] = "" if rest.replace("-", ":") == mac else rest.strip()[:60]
+            if now - blue.get("since", now) < 3:
+                return                    # remembered from before, not necessarily here now
+        elif not rest.startswith(("ManufacturerData", "ServiceData", "TxPower", "AdvertisingFlags")):
+            return
+        d["seen"] = now
+        if mac in mine["bt"] and not d["here"]:
+            d["here"] = True
+            record("INSERT INTO my_bluetooth VALUES(?,?,?,?)", (now, mine["bt"][mac], "arrived", d["dbm"]))
+
+
+def blue_loop():
+    if not shutil.which("bluetoothctl"):
+        blue["error"] = "bluetoothctl isn't installed."
+        return
+    while not stopping:
+        a, b = pty.openpty()
+        p = subprocess.Popen(["bluetoothctl"], stdin=b, stdout=b, stderr=b, start_new_session=True,
+                             env={**os.environ, "TERM": "dumb", "LC_ALL": "C.UTF-8"})
+        os.close(b)
+        procs.append(p)
+        blue["since"] = time.time() + 2
+        time.sleep(2)
+        buf = b""
+        try:
+            os.write(a, b"power on\nscan on\n")
+            while True:
+                buf += os.read(a, 65536)
+                *lines, buf = re.split(rb"[\r\n]+", buf)
+                for ln in lines:
+                    s = ln.decode("utf-8", "replace")
+                    if "Discovery started" in s or "Discovering: yes" in s:
+                        blue.update(on=True, error="")
+                    elif "No default controller" in s or "Failed to" in s or "NotReady" in s:
+                        blue.update(on=False, error="Bluetooth isn't ready. Is it switched on, and is Kismet closed?")
+                    on_blue(s)
+        except OSError:
+            pass
+        os.close(a)
+        p.wait()
+        procs.remove(p)
+        blue.update(on=False, error=blue["error"] or "Bluetooth stopped. Trying again.")
+        for _ in range(10):
+            if stopping:
+                return
+            time.sleep(1)
+
+
+said = {}
+
+
+def watch():
+    """Logs radio and Bluetooth trouble once, when it changes."""
+    for name, x in (("Radio", radio), ("Bluetooth", blue)):
+        state = x["error"] or ("on" if x["on"] else "")
+        if state and said.get(name) != state:
+            said[name] = state
+            if state == "on":
+                LOG.info(f"{name}: listening")
+            elif "switched off for this run" not in state:
+                tell("error", f"{name}: {state}")
+
+
+def tidy():
+    while True:
+        watch()
+        now = time.time()
+        with lock:
+            for mac, d in list(bt.items()):
+                if now - d["seen"] > NEAR:
+                    if mac in mine["bt"]:
+                        if d["here"]:
+                            d["here"] = False
+                            record("INSERT INTO my_bluetooth VALUES(?,?,?,?)", (now, mine["bt"][mac], "left", d["dbm"]))
+                    elif now - d["seen"] > max(NEAR, prefs["keep"] * 60):
+                        del bt[mac]
+            for k, t in list(tires.items()):
+                if k not in mine["tire"] and now - t["seen"] > max(LEARN, prefs["keep"] * 60):
+                    del tires[k]
+            for k, x in list(air.items()):
+                if now - x["seen"] > prefs["keep"] * 60:
+                    del air[k]
+            m = int(now // 60)
+            n = sum(now - d["seen"] <= NEAR for d in bt.values())
+            if not minutes or minutes[-1][0] != m:
+                if minutes:
+                    record("INSERT INTO counts VALUES(?,?,?)", tuple(minutes[-1][:3]))
+                life_list(now)
+                kinds = collections.Counter(x["group"] for x in everything(now))
+                for g, n_ in kinds.items():
+                    record("INSERT INTO types VALUES(?,?,?)", (m, g, n_))
+                for mac, name in mine["bt"].items():
+                    d = bt.get(mac)
+                    if d and now - d["seen"] <= NEAR:
+                        d.setdefault("hist", collections.deque(maxlen=60)).append((m, d["dbm"]))
+                        record("INSERT INTO my_signal VALUES(?,?,?)", (m, name, d["dbm"]))
+                minutes.append([m, n, 0, kinds])
+            else:
+                minutes[-1][1] = max(minutes[-1][1], n)
+            while hits and now - hits[0][0] > 3600:
+                hits.popleft()
+            if rec and now >= rec["end"]:
+                rec_stop()
+        time.sleep(2)
+
+
+def life_list(now=None):
+    """Every KIND of thing ever heard, kept for good. No names, IDs or times for individual gadgets."""
+    c = db()
+    try:
+        if now:
+            with c:
+                for (g, label), n in collections.Counter((x["group"], x["label"]) for x in everything(now)).items():
+                    c.execute("INSERT INTO life_list VALUES(?,?,?,?) ON CONFLICT(kind, label) DO UPDATE SET most=max(most, excluded.most)",
+                              (g, label, time.strftime("%Y-%m-%d", time.localtime(now)), n))
+        life[:] = [dict(zip(("group", "label", "first", "most"), r)) for r in c.execute("SELECT * FROM life_list ORDER BY kind, label")]
+    finally:
+        c.close()
+
+
+SALT = os.urandom(16)
+
+
+def ticket(kind, key):
+    """Stands in for a device's ID on the page. Changes every time this program starts."""
+    return hashlib.sha256(SALT + f"{kind}{key}".encode()).hexdigest()[:16]
+
+
+def facts(d, x):
+    """Everything one of your own devices says about itself. Only ever called for devices marked as yours."""
+    get = lambda k: (d.get(k) or {}).get("data")
+    own = lambda c: f"{c} ({classify.LOOKUP['services'][c]})" if c in classify.LOOKUP["services"] else STANDARD.get(c, c)
+    raw = lambda v: " ".join(f"{n:02x}" for n in (v or {}).get("data") or [])
+    out = [("Bluetooth name", get("Name")), ("ID", get("Address")), ("ID type", "changes every few minutes" if x["rot"] else "random, but stays the same" if get("AddressType") == "random" else "fixed"),
+           ("Type", x["label"]), ("Maker", x["maker"]), ("Paired with this computer", "yes" if get("Paired") else "no"), ("Transmit power", f"{get('TxPower')} dBm" if get("TxPower") is not None else "")]
+    for u, v in (get("ServiceData") or {}).items():
+        if u[4:8].lower() == "180f" and (v or {}).get("data"):
+            out.append(("Battery", f"{v['data'][0]}%"))
+    codes = classify.codes(d)
+    out.append(("Services it announces", ", ".join(own(c) for c in codes if c != "private") + (" and a private one" if "private" in codes else "")))
+    out += [(f"Maker data ({classify.real_maker(k) or 'code ' + str(k)})", raw(v)) for k, v in (get("ManufacturerData") or {}).items()]
+    out += [(f"Service data ({own(u[4:8].lower())})", raw(v)) for u, v in (get("ServiceData") or {}).items()]
+    return [(a, str(b)[:300]) for a, b in out if b]
+
+
+STANDARD = {"1800": "basic info", "1801": "basic info", "180a": "device information", "180f": "battery", "1812": "keyboard, mouse or controller", "181a": "environment sensor", "110b": "audio playback", "110e": "remote control", "111e": "hands-free calls", "1802": "find me", "1803": "link loss", "1804": "transmit power"}
+
+
+def erase(everything_too):
+    """Clears the logs. With everything_too, also your devices, settings, categories and pictures, as if new."""
+    rec.clear()
+    log_clear()
+    c = db()
+    try:
+        c.execute("PRAGMA secure_delete=ON")       # overwrite the old data, don't just forget where it was
+        with c:
+            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_bluetooth", "life_list"):
+                c.execute(f"DELETE FROM {t}")
+        c.execute("VACUUM")
+    finally:
+        c.close()
+    for x in (life, minutes, hits, last_tire, tires, bt, air):
+        x.clear()
+    count.update(tires=0, meters=0, other=0)
+    if not everything_too:
+        return
+    mine.update(tire={}, bt={})
+    learn.update(tire=0, bt=0)
+    prefs.update({k: FRESH.get(k, False) for k in prefs})
+    log_setup()
+    classify.reset()
+    products.clear()
+    image_job["epoch"] += 1
+    wipe()
+
+
+def wipe():
+    for folder in (LOGOS, PHOTOS, PRODUCTS):
+        for f in os.listdir(folder) if os.path.isdir(folder) else ():
+            if os.path.isfile(os.path.join(folder, f)):
+                os.remove(os.path.join(folder, f))
+    for f in ("mine.json", "settings.json", "my_categories.json", "makers.json"):
+        if os.path.exists(os.path.join(HERE, f)):
+            os.remove(os.path.join(HERE, f))
+    find_logos()
+
+
+def everything(now, hold=None):
+    """What is on the air: right now, or with hold, everything from the last hour. IDs are left out on purpose."""
+    out = []
+    for k, d in bt.items():
+        if now - d["seen"] <= (hold or NEAR):
+            if not d.get("group"):
+                d["group"], d["label"], d["maker"], d["sig"] = classify.classify(d["name"], {})
+            own = k in mine["bt"]
+            if d["group"] in classify.HIDDEN and not own:     # other people's health and police equipment is none of our business
+                out.append({"group": "personal", "label": "Personal device", "name": "", "dbm": d["dbm"], "seen": d["seen"], "mine": False, "maker": "", "rot": False, "n": d.get("n", 0)})
+                continue
+            out.append({"group": d["group"], "label": d["label"], "sig": d["sig"], "name": mine["bt"].get(k) or (d["name"] if prefs["names"] and hold else classify.polite(d["name"])), "dbm": d["dbm"], "seen": d["seen"], "mine": k in mine["bt"], "tk": ticket("bt", k),
+                        "maker": d.get("maker", ""), "clue": d.get("clue", ""), "rot": bool(d.get("rot")), "n": d.get("n", 0), **look(d["name"], d["label"], d.get("maker", ""), d["group"])})
+    for k, t in tires.items():
+        if now - t["seen"] <= (hold or 300):
+            out.append({"group": "tire", "label": "Tire sensor", "name": mine["tire"].get(k, ""), "psi": t["psi"], "seen": t["seen"], "mine": k in mine["tire"], "tk": ticket("tire", k),
+                        "temp": t["temp"], "band": t["band"], "snr": t["snr"], "info": t["info"], "n": t["n"], **look("", "Tire sensor", "", "tire")})
+    for x in air.values():
+        if now - x["seen"] > (hold or 300):
+            continue
+        out.append({"group": x["group"], "label": x["label"], "name": "", "n": x["n"], "seen": x["seen"], "mine": False,
+                    "band": x["band"], "snr": x["snr"], "info": x["info"], **look("", x["label"], "", x["group"])})
+    return out
+
+
+def needle():
+    """Just enough for the signal meter, which asks several times a second."""
+    now, top, own = time.time(), None, {}
+    with lock:
+        for k, d in bt.items():
+            if d["dbm"] is None or now - d["seen"] > 10:
+                continue
+            if k in mine["bt"]:
+                own[k] = d["dbm"]
+            if not top or d["dbm"] > top[0]:
+                hide = d.get("group") in classify.HIDDEN and k not in mine["bt"]
+                top = (d["dbm"], "Personal device" if hide else mine["bt"].get(k) or (d["name"] if prefs["names"] else classify.polite(d["name"])) or d.get("label") or "Unknown Bluetooth")
+        return {"top": top, "own": own, "hit": [now - hits[-1][0], hits[-1][1]] if hits else None}
+
+
+# Kinds that were sorted differently before: old label -> new category and label (None: drop it)
+RESORTED = {"Google Nest gadget": ("nest", "Google Nest gadget"), "Google device": ("nest", "Google gadget"), "LaMetric clock": ("smart", "LaMetric clock"), "HomeKit accessory": ("smart", "HomeKit accessory"),
+            "Smart light": ("light", "Smart light"), "Car (Tesla)": ("vehicle", "Tesla"), "Windows computer": ("computer", "Windows computer"), "AirPlay speaker or Apple TV": ("tv", "AirPlay speaker or Apple TV"),
+            "Etekcity device": ("smart", "Smart home gadget"), "Qingdao Haier Technology device": ("appliance", "Appliance"), "Ricoh Company device": ("office", "Printer or office device"),
+            "Bluetooth SIG Specification Reserved Def device": None}
+
+
+def resort():
+    """Tidies the life list after the sorting rules improve."""
+    c = db()
+    try:
+        with c:
+            for g, label, first, most in c.execute("SELECT * FROM life_list").fetchall():
+                new = RESORTED.get(label, (g, label)) if g in ("home", "smart", "phone", "audio", "unknown") else (g, label)
+                if new == (g, label):
+                    continue
+                c.execute("DELETE FROM life_list WHERE kind=? AND label=?", (g, label))
+                if new:
+                    c.execute("INSERT INTO life_list VALUES(?,?,?,?) ON CONFLICT(kind, label) DO UPDATE SET most=max(most, excluded.most), first_day=min(first_day, excluded.first_day)", (*new, first, most))
+    finally:
+        c.close()
+
+
+def snapshot():
+    now = time.time()
+    with lock:
+        near = {k: d for k, d in bt.items() if now - d["seen"] <= NEAR}
+        out = {"build": int(os.path.getmtime(os.path.join(HERE, "scanner.html"))), "cats": classify.titles(), "map": os.path.exists(os.path.join(HERE, "..", "security-map", "security.py")), "rec": dict(rec), "hits": collections.Counter(b for t, b in hits if now - t < 3600), "now": now, "up": now - start, "radio": radio, "blue": {k: blue[k] for k in ("on", "error")}, "count": count,
+               "minutes": list(minutes), "learn": {k: max(0, v - now) for k, v in learn.items()},
+               "life": life, "prefs": prefs, "all": everything(now, prefs["keep"] * 60), "bands": bands_on,
+               "others": sum(k not in mine["bt"] for k in near),
+               "tires": [{"key": k, "name": n, **tires.get(k, {})} for k, n in mine["tire"].items()],
+               "pics": {"logos": len(logo_names), "judge": bool(Image), "found": sum("neat" in v or "mine" in v for k, v in products.items() if not k.startswith("logo:")), "stamp": pics_changed(), "resting": max(0, resting["until"] - now), **image_job}, "log": {"level": prefs["log"], "errors": trouble_count["error"], "warnings": trouble_count["warning"]}, "credits": {k: v for k, v in products.items() if "title" in v},
+               "bt": [{"key": k, "name": n, "group": bt.get(k, {}).get("group") or "unknown", "photo": os.path.basename(photo_path("bt", k)) if os.path.exists(photo_path("bt", k)) else "",
+                       **look(bt.get(k, {}).get("name") or n, bt.get(k, {}).get("label", ""), bt.get(k, {}).get("maker", ""), bt.get(k, {}).get("group") or "unknown"), "dbm": bt.get(k, {}).get("dbm"), "seen": bt.get(k, {}).get("seen", 0),
+                       "here": k in near, "maker": bt.get(k, {}).get("maker", ""), "label": bt.get(k, {}).get("label", ""), "rot": bool(bt.get(k, {}).get("rot")),
+                       "n": bt.get(k, {}).get("n", 0), "facts": bt.get(k, {}).get("facts", []), "hist": [[int(now // 60) - a, b] for a, b in bt.get(k, {}).get("hist", ())]} for k, n in mine["bt"].items()]}
+        if learn["tire"] > now:           # only sensors heard since you pressed the button
+            t0 = learn["tire"] - LEARN
+            out["pickTires"] = sorted(({"key": k, **t} for k, t in tires.items() if k not in mine["tire"] and t["seen"] >= t0),
+                                      key=lambda t: (-t["n"], -(t["rssi"] or -99)))[:12]
+        if learn["bt"] > now:             # anything with a name, plus unnamed things in the room with you
+            private = lambda d: d.get("group") in classify.HIDDEN
+            out["pickBt"] = sorted(({"key": k, "name": "" if private(d) else d["name"], "dbm": d["dbm"], "label": "Personal device" if private(d) else d.get("label", ""),
+                                     "rot": bool(d.get("rot"))} for k, d in near.items()
+                                    if k not in mine["bt"] and d["dbm"] is not None and (d["name"] or d["dbm"] >= -70)), key=lambda d: (d["rot"], -d["dbm"]))[:40]
+    return out
+
+
+class Web(BaseHTTPRequestHandler):
+    def reply(self, body, kind="application/json"):
+        self.send_response(200)
+        for k, v in (("Content-Type", kind), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")):
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+    def local(self):
+        ok = self.headers.get("Host", "").split(":")[0] in ("localhost", "127.0.0.1")
+        if not ok:
+            self.send_error(403)
+        return ok
+
+    def do_GET(self):
+        if not self.local():
+            return
+        if self.path == "/data":
+            self.reply(json.dumps(snapshot()).encode())
+        elif self.path == "/needle":
+            self.reply(json.dumps(needle()).encode())
+        elif self.path == "/recordings":
+            with lock:
+                self.reply(json.dumps([dict(zip(("id", "name", "start", "planned", "stop"), r)) for r in rows("SELECT * FROM recordings ORDER BY id DESC")]).encode())
+        elif re.fullmatch(r"/(report|csv)/\d{1,9}", self.path):
+            _, what, i = self.path.split("/")
+            r = report(int(i)) if what == "report" else sheet(int(i))
+            if r is None:
+                self.send_error(404)
+            elif what == "report":
+                self.reply(json.dumps(r).encode())
+            else:
+                self.reply(r, "text/csv; charset=utf-8")
+        elif self.path == "/log":
+            self.reply(json.dumps(log_lines()).encode())
+        elif self.path == "/log.txt":
+            self.reply("\n".join("  ".join(p) for p in log_lines()).encode(), "text/plain; charset=utf-8")
+        elif self.path == "/brand.png":
+            with open(os.path.join(HERE, "brand.png"), "rb") as f:
+                self.reply(f.read(), "image/png")
+        elif self.path in ("/icons.svg", "/app.svg"):
+            with open(os.path.join(HERE, self.path[1:]), "rb") as f:
+                self.reply(f.read(), "image/svg+xml")
+        elif re.fullmatch(r"/(logo/[a-z0-9-]{1,40}|product/[a-z0-9-]{1,40}|photo/[0-9a-f]{20})(\?.*)?", self.path):
+            what, n = self.path.partition("?")[0][1:].split("/")
+            for p in ([os.path.join(LOGOS, n + e) for e in (".png", ".svg", ".jpg", ".webp")] if what == "logo" else [os.path.join(PRODUCTS if what == "product" else PHOTOS, n)]):
+                if os.path.isfile(p):
+                    with open(p, "rb") as f:
+                        b = f.read(8_000_000)
+                    if picture(b):
+                        return self.reply(b, picture(b))
+            self.send_error(404)
+        elif self.path == "/":
+            with open(os.path.join(HERE, "scanner.html"), "rb") as f:
+                self.reply(f.read(), "text/html; charset=utf-8")
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if not self.local():
+            return
+        if self.headers.get("X-Gadgets") != "1":      # blocks other web pages from sending changes
+            return self.send_error(403)
+        if self.path.startswith("/photo?"):        # a picture you chose for one of your own devices
+            key, size = urllib.parse.unquote(self.path[7:]), int(self.headers.get("Content-Length", 0))
+            b = self.rfile.read(size) if 0 <= size <= 8_000_000 else b""
+            p = photo_path("bt", key)
+            if key not in mine["bt"] or (b and picture(b) not in ("image/png", "image/jpeg", "image/webp")):
+                return self.send_error(400)
+            os.makedirs(PHOTOS, exist_ok=True)
+            if b:
+                with open(p, "wb") as f:
+                    f.write(b)
+            elif os.path.exists(p):
+                os.remove(p)
+            return self.reply(b"{}")
+        m = re.fullmatch(r"/picture\?(logo|product)=([a-z0-9-]{1,40})", self.path)
+        if m:                                      # a picture you chose for a maker or a kind of product
+            size = int(self.headers.get("Content-Length", 0))
+            b = self.rfile.read(size) if 0 <= size <= 8_000_000 else None
+            with lock:
+                known = any(m[2] == x.get("lk" if m[1] == "logo" else "pk") for x in everything(time.time(), 3600))
+                if b is None or not known or (b and picture(b) not in ("image/png", "image/jpeg", "image/webp")):
+                    return self.send_error(400)
+                set_picture(m[1], m[2], b)
+            return self.reply(b"{}")
+        try:
+            q = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)))
+            kind, do = q["kind"], q.get("do")
+            if kind == "prefs":
+                with lock:
+                    for k in ("names", "logos", "images"):
+                        if k in q:
+                            if q[k] is True and k != "names" and not (prefs["warned_" + k] or q.get("agreed") is True):
+                                raise ValueError          # the warning has to be accepted first
+                            prefs[k] = q[k] is True
+                            if prefs[k] and k != "names":
+                                prefs["warned_" + k] = True
+                    wake.set()
+                    if q.get("keep") in (5, 15, 30, 60):
+                        prefs["keep"] = q["keep"]
+                    if q.get("log") in LEVELS:
+                        prefs["log"] = q["log"]
+                        LOG.setLevel(LEVELS[q["log"]])
+                    if q.get("warned_own") is True:
+                        prefs["warned_own"] = True
+                    save_prefs()
+                return self.reply(b"{}")
+            if kind == "cat":
+                with lock:
+                    sig = str(q["sig"])[:200]
+                    if not sig:
+                        raise ValueError
+                    if not any(d.get("sig") == sig for d in bt.values()):
+                        raise ValueError
+                    classify.assign(sig, str(q.get("title") or "").strip()[:40])
+                    for d in bt.values():
+                        if d.get("sig") == sig:
+                            d["group"] = None
+                return self.reply(b"{}")
+            if kind == "rec":
+                with lock:
+                    if do == "start":
+                        rec_start(str(q.get("name") or "").strip()[:60] or time.strftime("Recording, %b %-d"), q["hours"])
+                    elif do == "stop":
+                        rec_stop()
+                    elif do == "delete" and rec.get("id") != int(q["id"]):
+                        r = rows("SELECT start, COALESCE(stop, planned) FROM recordings WHERE id=?", (int(q["id"]),))
+                        if r:
+                            a, b = r[0]
+                            for t in ("counts", "types", "my_signal"):
+                                log(f"DELETE FROM {t} WHERE minute BETWEEN ? AND ?", (int(a // 60), int(b // 60)))
+                            for t in ("my_tires", "my_bluetooth"):
+                                log(f"DELETE FROM {t} WHERE ts BETWEEN ? AND ?", (a, b))
+                            log("DELETE FROM recordings WHERE id=?", (int(q["id"]),))
+                return self.reply(b"{}")
+            if kind == "erase":
+                if q.get("what") not in ("logs", "all", "applog"):
+                    raise ValueError
+                if q["what"] == "applog":
+                    log_clear()
+                    return self.reply(b"{}")
+                with lock:
+                    erase(q["what"] == "all")
+                return self.reply(b"{}")
+            assert kind in ("tire", "bt")
+            if do == "claim" and not prefs["warned_own"]:
+                raise ValueError                              # the ownership warning has to be accepted first
+            if "ticket" in q:                                 # the page never sees the ID of a device that isn't yours
+                with lock:
+                    q["key"] = next(k for k in (tires if kind == "tire" else bt) if ticket(kind, k) == q["ticket"])
+            with lock:
+                if do == "learn":
+                    learn[kind] = time.time() + LEARN if q.get("on") else 0
+                elif do == "claim" and q["key"] in (tires if kind == "tire" else bt):
+                    mine[kind][q["key"]] = str(q["name"]).strip()[:40] or "Unnamed"
+                    save()
+                elif do == "forget":
+                    mine[kind].pop(q["key"], None)
+                    for x in (bt.get(q["key"], {}),) if kind == "bt" else ():
+                        x.pop("facts", None), x.pop("hist", None)
+                    save()
+                else:
+                    return self.send_error(400)
+        except (ValueError, KeyError, TypeError, AssertionError, StopIteration):
+            return self.send_error(400)
+        self.reply(b"{}")
+
+    def log_message(self, *a):
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        e = sys.exc_info()[1]
+        if not isinstance(e, OSError):   # a closed browser tab is not an error
+            tell("error", f"Page request failed: {''.join(traceback.format_exception(e))[-900:]}")
+
+
+def main():
+    global stopping
+    log_setup()
+    threading.excepthook = lambda a: tell("error", f"{a.thread.name if a.thread else 'A part'} stopped working: {''.join(traceback.format_exception(a.exc_type, a.exc_value, a.exc_traceback))[-900:]}")
+    try:
+        srv = Server(("127.0.0.1", PORT), Web)
+    except OSError:
+        sys.exit(f"Port {PORT} is busy. Is this already running?")
+    srv.daemon_threads = True
+    a = sys.argv
+    want = a[a.index("--bands") + 1] if "--bands" in a[:-1] else "315,433,915"
+    bands_on.extend(b for b in BANDS if b in want.split(","))
+    if not bands_on:
+        sys.exit("Choose from these bands: 315,345,433,915")
+    life_list()
+    find_logos()
+    load_products()
+    resort()
+    if not rows("SELECT 1 FROM recordings"):      # history from before recordings existed
+        old = rows("SELECT MIN(minute), MAX(minute) FROM counts")[0]
+        if old[0]:
+            log("INSERT INTO recordings(name, start, planned, stop) VALUES(?,?,?,?)", ("First run", old[0] * 60, old[1] * 60 + 59, old[1] * 60 + 59))
+    rec_resume()
+    if "--no-radio" in a:
+        radio["error"] = "Radio is switched off for this run."
+    else:
+        threading.Thread(target=radio_loop, args=(bands_on,), daemon=True).start()
+    if "--no-bluetooth" in a:
+        blue["error"] = "Bluetooth is switched off for this run."
+    else:
+        threading.Thread(target=blue_loop, daemon=True).start()
+        threading.Thread(target=detail_loop, daemon=True).start()
+    threading.Thread(target=tidy, daemon=True).start()
+    threading.Thread(target=image_loop, daemon=True).start()
+    LOG.info("Started, listening on " + ", ".join(bands_on) + " MHz")
+    if not Image:
+        tell("warning", "python3-pil isn't installed, so photos from Wikimedia can't be checked and are skipped")
+    print(f"Sam's SDR Scanner: http://localhost:{PORT}\nPress Ctrl+C to stop.")
+    if "--no-browser" not in a:
+        threading.Timer(1, webbrowser.open, [f"http://localhost:{PORT}"]).start()
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        stopping = True
+        LOG.info("Stopped")
+        for p in list(procs):
+            p.terminate()
+        for p in list(procs):
+            try:
+                p.wait(4)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        print("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()

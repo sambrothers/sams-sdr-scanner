@@ -1,0 +1,110 @@
+# Sam's SDR Scanner
+
+<img src="app.svg" width="96" align="right" alt="">
+
+**See the Bluetooth and radio devices around you, live, in your browser.**
+
+![The scanner showing a signal meter, colored tiles and a list of devices](docs/screenshot.png)
+
+## Why this exists
+
+Modern homes are full of things that talk through the air: locks, lights, TVs, watches, meters, even car tires. Most people have no idea how much is being broadcast, or what it says.
+
+This project makes it visible. It's for learning:
+
+- what your own devices announce about themselves
+- how crowded the airwaves around you are, and when
+- how Bluetooth and low-cost software-defined radio (SDR) work
+
+It shows what devices already broadcast. It doesn't connect to them, unlock anything or decode private content.
+
+**It isn't for tracking people.** Other people's devices are counted, not followed, and that part can't be switched off. See [Privacy](#privacy).
+
+## What it does
+
+- Sorts devices into categories, such as locks, lights, TVs, speakers and tire sensors
+- Shows a signal meter you can use to play hot and cold with your own devices
+- Reads tire sensors, utility meters, weather stations and remotes with an SDR dongle
+- Records totals for 5 minutes to 30 days, with charts and a spreadsheet
+- Shows everything a device announces, once you tick **Mine** on one you own
+- Looks up maker logos and product photos, if you turn that on
+
+## Hardware you need
+
+| | Needed? | Notes |
+|---|---|---|
+| **Linux computer** | Yes | Built and tested on a Raspberry Pi 5. Other Debian or Ubuntu computers should work too. |
+| **Bluetooth 4.0 or newer** | For Bluetooth devices | Built into the Raspberry Pi 5 and most laptops. A USB adapter works too. |
+| **RTL-SDR dongle** | For radio devices | Built and tested with the [RTL-SDR Blog V4](https://www.rtl-sdr.com/). Other RTL-SDR dongles that work with rtl_433 should too. |
+| **Antenna** | With the dongle | The small one that comes with most dongles is fine for 315, 433 and 915 MHz. |
+| **Internet** | Optional | Only for logos and product photos. |
+
+You can start with just Bluetooth and add a dongle later.
+
+## Software you need
+
+- Debian, Ubuntu or Raspberry Pi OS, with Python 3.10 or newer (tested on Ubuntu 26.04)
+- [rtl_433](https://github.com/merbanan/rtl_433), BlueZ and Pillow, which the installer adds for you
+
+## Install
+
+```bash
+git clone https://github.com/sambrothers/sams-sdr-scanner.git
+cd sams-sdr-scanner
+bash install.sh
+```
+
+## Use
+
+```bash
+python3 scanner.py
+```
+
+The page opens at <http://localhost:8092>. Press Ctrl+C in the terminal to stop.
+
+| Option | What it does |
+|---|---|
+| `--no-radio` | Bluetooth only, for when you have no dongle |
+| `--no-bluetooth` | Radio only |
+| `--bands 315,433` | Listen only on these bands. Choose from 315, 345, 433 and 915 |
+| `--no-browser` | Don't open the page automatically |
+
+The dongle listens to one band at a time, 20 seconds each. Fewer bands means fewer missed signals.
+
+## Privacy
+
+**Always on, with no setting to change it:**
+
+- Other people's devices are never saved one by one. Recordings keep only totals, such as "12 phones."
+- Other people's health devices and police equipment are shown only as "Personal device."
+- IDs of devices that aren't yours stay off the main list. While you're adding a device, you see the last few characters so you can pick the right one.
+- The page can only be opened on the computer running it.
+
+**Your choice:**
+
+- Full details and history are kept only for devices you tick as **Mine**. Collecting this about devices that don't belong to you may be illegal, so only tick what you own or have permission to test.
+- Logos and product photos are **off** until you turn them on. When on, the names of makers and products near you are sent to jsDelivr, Icecat, Wikimedia Commons and some makers' own sites. A list of Bluetooth companies is also downloaded from GitHub once a week.
+- **Erase data** clears the logs or everything.
+
+## If something goes wrong
+
+Choose **Show log** near the bottom of the page. You can also set how much it writes down.
+
+| Problem | Try this |
+|---|---|
+| "Another program is using the radio" | Close other programs using the dongle, such as SDR++ or Gqrx. |
+| The dongle isn't found | Newer dongles may need a newer driver. See the [RTL-SDR setup guide](https://www.rtl-sdr.com/rtl-sdr-quick-start-guide/). |
+| No Bluetooth devices | Run `bluetoothctl show` and check that it says `Powered: yes`. |
+| No tire sensors | Most only transmit while the car is moving. |
+| A device is in the wrong category | Choose **Move** beside it. |
+| Few product photos | Only photos with a clean, white background are used, and many devices never say which model they are. |
+
+## Credits and license
+
+© 2026 Sam Brothers. Written with the help of Claude, an AI assistant.
+
+Licensed under the GNU General Public License, version 3 or later. See [LICENSE](LICENSE). The SB logo is Sam Brothers' personal mark. If you publish your own version, please use your own name and logo.
+
+Radio decoding is done by [rtl_433](https://github.com/merbanan/rtl_433). For the icons and data lists, see [THIRD_PARTY.md](THIRD_PARTY.md).
+
+Company names and logos belong to their owners. This project isn't affiliated with or endorsed by any of them.
