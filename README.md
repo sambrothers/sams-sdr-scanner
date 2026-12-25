@@ -87,6 +87,7 @@ The dongle listens to one band at a time, 20 seconds each. Fewer bands means few
 
 - Full details and history are kept only for devices you tick as **Mine**. Collecting this about devices that don't belong to you may be illegal, so only tick what you own or have permission to test.
 - Logos and product photos are **off** until you turn them on. When on, the names of makers and products near you are sent to jsDelivr, Icecat, Wikimedia Commons and some makers' own sites. A list of Bluetooth companies is also downloaded from GitHub once a week.
+- Maker and product names are links. Nothing is sent until you click one. Then that website, or DuckDuckGo for the dotted ones, sees the name and your internet address.
 - **Erase data** clears the logs or everything.
 
 ## If something goes wrong

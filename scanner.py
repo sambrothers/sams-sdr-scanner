@@ -170,6 +170,9 @@ def load_products():
             products.update(json.load(f))
     except (OSError, ValueError):
         pass
+    for p in products.values():          # found before product links existed: look once more, to get the page's address
+        if p.get("license") == "from the maker's store" and not p.get("like") and "url" not in p:
+            p["retry"] = 0
 
 
 def save_products():
@@ -336,6 +339,31 @@ def icecat(maker, model):
 STORES = {"Levoit": "levoit.com", "LaMetric": "store.lametric.com", "Notta": "shop.notta.ai/en-us", "Whisker": "www.litter-robot.com", "Etekcity": "etekcity.com", "Anker": "www.anker.com", "Wyze": "www.wyze.com"}
 # Exact models with a known product page
 PAGES = {"Govee H70C5": "https://us.govee.com/products/christmas-string-lights-2", "NVIDIA Shield TV": "https://www.nvidia.com/en-us/shield/shield-tv-pro/"}
+# Makers' own websites. Any other maker gets a web search instead of a guess.
+SITES = {classify.slug(k): v for k, v in {
+    "Amazon": "www.amazon.com", "Anker": "www.anker.com", "Apple": "www.apple.com", "Audi": "www.audiusa.com", "August": "august.com", "BMW": "www.bmwusa.com", "Beats": "www.beatsbydre.com", "Bose": "www.bose.com",
+    "Brother": "www.brother-usa.com", "Canon": "www.usa.canon.com", "Chamberlain": "www.chamberlain.com", "DJI": "www.dji.com", "Dell": "www.dell.com", "Epson": "epson.com", "Espressif": "www.espressif.com", "Etekcity": "etekcity.com",
+    "Fitbit": "www.fitbit.com", "Ford": "www.ford.com", "Garmin": "www.garmin.com", "GoPro": "gopro.com", "Google": "store.google.com", "Govee": "us.govee.com", "HP": "www.hp.com", "Haier": "www.haier.com", "Honda": "www.honda.com",
+    "Hyundai": "www.hyundaiusa.com", "JBL": "www.jbl.com", "Kia": "www.kia.com", "Kwikset": "www.kwikset.com", "LG": "www.lg.com", "LIFX": "www.lifx.com", "LaMetric": "lametric.com", "Levoit": "levoit.com", "Logitech": "www.logitech.com",
+    "Microsoft": "www.microsoft.com", "NVIDIA": "www.nvidia.com", "Nintendo": "www.nintendo.com", "Nissan": "www.nissanusa.com", "Notta": "www.notta.ai", "Philips Hue": "www.philips-hue.com", "PlayStation": "www.playstation.com",
+    "Ring": "ring.com", "Roku": "www.roku.com", "Samsung": "www.samsung.com", "Schlage": "www.schlage.com", "Sonos": "www.sonos.com", "Sony": "www.sony.com", "Subaru": "www.subaru.com", "Tesla": "www.tesla.com", "Tile": "www.tile.com",
+    "Toyota": "www.toyota.com", "Tuya": "www.tuya.com", "Volvo": "www.volvocars.com", "WHOOP": "www.whoop.com", "Whisker": "www.litter-robot.com", "Wyze": "www.wyze.com", "Yale": "shopyalehome.com", "ecobee": "www.ecobee.com", "iRobot": "www.irobot.com"}.items()}
+
+
+def links(maker, find, k):
+    """Where the maker's and the product's names lead: [address, True if it's the real page and False if it's a search]. Nothing is contacted until you click."""
+    search = lambda q: ["https://duckduckgo.com/?" + urllib.parse.urlencode({"q": q}), False]
+    host = SITES.get(classify.slug(maker)) if maker else None
+    to = {}
+    if maker:
+        to["site"] = [f"https://{host}/", True] if host else search(maker + " official website")
+    if find:
+        p = products.get(k, {})
+        page = PAGES.get(find) or ("" if p.get("like") else p.get("url"))
+        to["page"] = [page, True] if page else search(f"{find} site:{host.removeprefix('www.')}" if host else find)
+    return to
+
+
 # What to show when a device doesn't say which model it is: a similar one, always marked as similar
 KINDS = {"lock": ("lock", "smart lock"), "garage": ("garage door opener", "garage door opener"), "camera": ("camera", "security camera"), "alarm": ("smoke detector", "smoke detector"), "light": ("lamp", "smart bulb"), "climate": ("thermostat", "thermostat"),
          "appliance": ("appliance", "home appliances"), "tv": ("TV", "television set"), "audio": ("speaker", "bluetooth speaker"), "watch": ("watch", "smartwatch"), "phone": ("phone", "smartphone"), "computer": ("laptop", "laptop"),
@@ -367,7 +395,9 @@ def store_photo(maker, want, exactly):
         for p in d["resources"]["results"]["products"]:
             title, url = str(p.get("title") or ""), str(p.get("image") or "")
             if url.startswith("https://cdn.shopify.com/") and not re.search(r"filter|refurb|replacement|bundle|case|cable| \+ ", title, re.I) and (not exactly or all(w in title.lower() for w in want.lower().split())):
-                return url + ("&" if "?" in url else "?") + "width=250", {"title": title[:120], "by": maker, "license": "from the maker's store", "page": f"https://{STORES[maker].split('/')[0]}/"}
+                path = str(p.get("url") or "").partition("?")[0]
+                return url + ("&" if "?" in url else "?") + "width=250", {"title": title[:120], "by": maker, "license": "from the maker's store", "page": f"https://{STORES[maker].split('/')[0]}/",
+                                                                         **({"url": f"https://{STORES[maker].split('/')[0]}{path}"} if re.fullmatch(r"(/[a-z-]{2,5})?/products/[\w%.-]+", path) else {})}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None                      # this store is closed to us today: the other sources still count
 
@@ -527,7 +557,7 @@ def look(name, label, maker, group):
     e = exact(group, label, b, m)
     k = classify.slug(e or f"{b} {label}") if group not in ("health", "police", "personal") and label != "Unknown Bluetooth" else ""
     p = products.get(k, {})
-    return {"brand": b, "lk": l, "pk": k, "model": m, "exact": bool(e), "logo": l if l in logo_names else "", "like": bool(p.get("like")), "find": e or (label if not b or b.lower() in label.lower() else f"{b} {label}"), "img": k if "mine" in p or p.get("neat") and prefs["images"] else ""}
+    return {**(links(b, e, k) if group not in ("police", "personal") else {}), "brand": b, "lk": l, "pk": k, "model": m, "exact": bool(e), "logo": l if l in logo_names else "", "like": bool(p.get("like")), "find": e or (label if not b or b.lower() in label.lower() else f"{b} {label}"), "img": k if "mine" in p or p.get("neat") and prefs["images"] else ""}
 
 
 def meter(r):
@@ -1012,7 +1042,11 @@ def earlier(now, shown):
             was = found.get(r[:4], ("", 0))
             found[r[:4]] = (max(was[0], r[4]), max(was[1], r[5]))
     found = [(*k, *v) for k, v in found.items()]
-    return [dict(zip(("group", "label", "maker", "model", "day", "most"), r)) for r in found if r[:4] not in live]
+    out = [dict(zip(("group", "label", "maker", "model", "day", "most"), r)) for r in found if r[:4] not in live]
+    for x in out:
+        e = exact(x["group"], x["label"], x["maker"], x["model"])
+        x.update(links(x["maker"], e, classify.slug(e)))
+    return out
 
 
 def life_list(now=None):
