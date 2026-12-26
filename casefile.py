@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = os.path.join(HERE, "cases")
-VERSION = "0.1 lab"
+VERSION = "0.2 lab"
 FILES = ("evidence.db", "audit.jsonl", "observations.csv", "report.html")
 FIELDS = (("number", 40), ("title", 100), ("examiner", 80), ("location", 120), ("basis", 20), ("authority", 300), ("notes", 2000))
 BASIS = {"own": "The examiner owns the devices in scope", "permission": "Written permission from the owner"}
@@ -200,7 +200,7 @@ class Case:
         i = self.info
         table = lambda head, body: "<table><tr>" + "".join(f"<th>{E(h)}</th>" for h in head) + "</tr>" + "".join("<tr>" + "".join(f"<td>{E(c)}</td>" for c in r) + "</tr>" for r in body) + "</table>"
         pairs = lambda d: '<table class="p">' + "".join(f"<tr><th>{E(k)}</th><td>{E(v)}</td></tr>" for k, v in d) + "</table>"
-        kind = {"bt": "Bluetooth", "tire": "Tire sensor"}
+        kind = {"bt": "Bluetooth", "tire": "Tire sensor", "radio": "Radio device"}
         scope = self.q("SELECT name, kind, device_id, added_utc, removed_utc FROM scope ORDER BY id")
         seen = {(k, d): r for k, d, *r in self.q("SELECT kind, device_id, COUNT(*), MIN(utc), MAX(utc), MIN(rssi), MAX(rssi), SUM(event='arrived'), SUM(event='left') FROM observations GROUP BY kind, device_id")}
         found = []
@@ -215,7 +215,7 @@ table{{border-collapse:collapse;width:100%;font-size:13px}}th,td{{text-align:lef
 <h1>Radio and Bluetooth observation report</h1><p>Case {E(i['number'])}{': ' + E(i['title']) if i.get('title') else ''}</p><p class="w"><b>Research tool.</b> {E(LIMITS[0])}</p>
 <h2>Case</h2>{pairs([('Case number', i['number']), ('Title', i.get('title') or '–'), ('Examiner', i['examiner']), ('Location', i.get('location') or '–'), ('Authority', BASIS[i['basis']]), ('Authority details', i.get('authority') or '–'), ('Opened (UTC)', i['opened']), ('Closed (UTC)', i.get('closed')), ('Notes', i.get('notes') or '–')])}
 <h2>Scope</h2><p>Only these devices were recorded one by one.</p>{table(('Name', 'Type', 'ID', 'Added (UTC)', 'Removed (UTC)'), [(n, kind[k], d, a, r) for n, k, d, a, r in scope])}
-<h2>Method</h2><p>The tool listened passively. It didn't connect to, unlock or send commands to any device. Bluetooth scanning can send ordinary scan requests, which ask nearby devices for their public details. Radio signals were decoded by rtl_433 and Bluetooth broadcasts came from BlueZ. For each device in scope it saved arrivals and departures, signal strength once a minute, each changed broadcast, and every decoded tire reading. A Bluetooth device counts as gone after 90 seconds of silence.</p>
+<h2>Method</h2><p>The tool listened passively. It didn't connect to, unlock or send commands to any device. Bluetooth scanning can send ordinary scan requests, which ask nearby devices for their public details. Radio signals were decoded by rtl_433 and Bluetooth broadcasts came from BlueZ. For each device in scope it saved arrivals and departures, signal strength once a minute, each changed broadcast, and every decoded radio message. A Bluetooth device counts as gone after 90 seconds of silence.</p>
 <h2>Observations</h2>{table(('Name', 'ID', 'Observations', 'First (UTC)', 'Last (UTC)', 'Signal, dBm or dB', 'Arrived / left'), found)}<p>Every observation is in evidence.db and observations.csv.</p>
 <h2>Everything heard, by type</h2><p>Devices counted each minute, including those in scope. The others weren't identified or saved one by one.</p>{table(('Type', 'Most at once', 'Average when heard', 'Minutes heard'), tot)}
 <h2>Interruptions and problems</h2>{table(('UTC', 'Event', 'Detail'), [(a['utc'], a['event'], a['detail']) for a in breaks]) if breaks else '<p>None logged.</p>'}

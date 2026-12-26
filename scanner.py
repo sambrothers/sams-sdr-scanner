@@ -50,6 +50,9 @@ try:
         mine = json.load(f)
 except (OSError, ValueError):
     mine = {"tire": {}, "bt": {}}
+OWN = ("tire", "bt", "radio")            # kinds of device you can mark as yours
+for k_ in OWN:
+    mine.setdefault(k_, {})
 
 
 KEEPS = (5, 15, 30, 60, 1440, 10080)      # minutes. The last two are 1 day and 1 week
@@ -697,6 +700,22 @@ def radio_kind(r):
     return "radio", "Other radio gadget"
 
 
+def meter_id(r):
+    """The number printed on a utility meter, as it's broadcast."""
+    return next((str(r[k]) for k in ("id", "EndpointID", "ERTSerialNumber", "ID") if r.get(k) not in (None, "")), "")
+
+
+def usage(r):
+    """A meter's own count. The units depend on the utility."""
+    return next((v for k, v in r.items() if "consumption" in k.lower() and isinstance(v, (int, float)) and not isinstance(v, bool)), None)
+
+
+def fahrenheit(r):
+    t = r.get("temperature_C")
+    f = t * 1.8 + 32 if isinstance(t, (int, float)) else r.get("temperature_F")
+    return round(f) if isinstance(f, (int, float)) else None
+
+
 def details():
     """Ask the Bluetooth service what each gadget says about itself."""
     r = subprocess.run(["busctl", "--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"],
@@ -748,6 +767,7 @@ def db(temp=False, create=False):
     else:
         c = sqlite3.connect(os.path.join(HERE, "scanner.db"), timeout=10)
     c.execute("CREATE TABLE IF NOT EXISTS my_tires(ts REAL, name TEXT, psi REAL, temp_f REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS my_radio(ts REAL, name TEXT, reading REAL, temp_f REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS recordings(id INTEGER PRIMARY KEY, name TEXT, start REAL, planned REAL, stop REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS my_bluetooth(ts REAL, name TEXT, event TEXT, dbm INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS my_signal(minute INTEGER, name TEXT, dbm INTEGER)")
@@ -899,10 +919,14 @@ def report(i):
         own.append({"name": n, "pct": min(100, round(100 * heard / logged)), "avg": avg and round(avg), "best": best, "left": left, "strip": [k in on for k in range(96)]})
     wheels = [dict(zip(("name", "n", "low", "high", "cold", "hot"), x)) for x in
               get("SELECT name, COUNT(*), MIN(psi), MAX(psi), MIN(temp_f), MAX(temp_f) FROM my_tires WHERE ts BETWEEN ? AND ? GROUP BY name ORDER BY name", (a, b))]
+    radios = []
+    for n, heard, cold, hot in get("SELECT name, COUNT(*), MIN(temp_f), MAX(temp_f) FROM my_radio WHERE ts BETWEEN ? AND ? GROUP BY name ORDER BY name", (a, b)):
+        use = [u for u, in get("SELECT reading FROM my_radio WHERE name=? AND reading IS NOT NULL AND ts BETWEEN ? AND ? ORDER BY ts", (n, a, b))]
+        radios.append({"name": n, "n": heard, "cold": cold, "hot": hot, "first": use[0] if use else None, "last": use[-1] if use else None})
     kinds = [[k, round(tot / logged, 1), top] for k, tot, top in get("SELECT kind, SUM(n), MAX(n) FROM types WHERE minute BETWEEN ? AND ? GROUP BY kind ORDER BY 2 DESC", m)]
     ns = [n for _, n, _ in counts]
     return {"id": i, "cats": classify.titles(), "name": name, "start": a, "end": b, "running": rec.get("id") == i, "minutes": len(counts), "line": line, "step": step, "avg": round(sum(ns) / logged, 1), "most": max(ns, default=0),
-            "least": min(ns, default=0), "tires": sum(t for *_, t in counts), "kinds": kinds, "own": own, "wheels": wheels}
+            "least": min(ns, default=0), "tires": sum(t for *_, t in counts), "kinds": kinds, "own": own, "wheels": wheels, "radios": radios}
 
 
 def sheet(i):
@@ -949,8 +973,19 @@ def on_radio(r):
             g, label = radio_kind(r)
             count["meters" if g == "meter" else "other"] += 1
             k = f"{r.get('model')}:{r.get('id', r.get('EndpointID', ''))}:{r.get('EndpointID', '')}:{r.get('channel', '')}"
-            air[k] = {"group": g, "label": label, "seen": now, "rssi": r.get("rssi"), "n": air.get(k, {}).get("n", 0) + 1,
+            if g == "meter":
+                k = "meter:" + meter_id(r)
+            old = air.get(k, {})
+            if label == "Utility meter":          # some of its messages don't say which kind
+                label = old.get("label", label)
+            air[k] = {"group": g, "label": label, "seen": now, "rssi": r.get("rssi"), "n": old.get("n", 0) + 1,
                       "band": band(r), "snr": r.get("snr"), "info": battery(r)}
+            if k in mine["radio"]:               # readings are kept only for your own
+                u, f = usage(r), fahrenheit(r)
+                air[k].update(use=u if u is not None else old.get("use"), temp=f if f is not None else old.get("temp"), last=now)
+                if now - old.get("seen", 0) > 5:
+                    record("INSERT INTO my_radio VALUES(?,?,?,?)", (now, mine["radio"][k], u, f))
+                on_case("see", "radio", k, "reading", now, r.get("rssi"), r)
             return
         key, p = f"{r.get('model')}:{r.get('id')}", psi(r)
         t = r.get("temperature_C")
@@ -1116,7 +1151,7 @@ def tidy():
                 if k not in mine["tire"] and now - t["seen"] > max(LEARN, live_keep()):
                     del tires[k]
             for k, x in list(air.items()):
-                if now - x["seen"] > live_keep():
+                if k not in mine["radio"] and now - x["seen"] > live_keep():
                     del air[k]
             m = int(now // 60)
             n = sum(now - d["seen"] <= NEAR for d in bt.values())
@@ -1235,7 +1270,7 @@ def erase(everything_too):
     try:
         c.execute("PRAGMA secure_delete=ON")       # overwrite the old data, don't just forget where it was
         with c:
-            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_bluetooth", "life_list", "day_kinds", *(("links",) if everything_too else ())):
+            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_radio", "my_bluetooth", "life_list", "day_kinds", *(("links",) if everything_too else ())):
                 c.execute(f"DELETE FROM {t}")
         c.execute("VACUUM")
     finally:
@@ -1245,7 +1280,7 @@ def erase(everything_too):
     count.update(tires=0, meters=0, other=0)
     if not everything_too:
         return
-    mine.update(tire={}, bt={})
+    mine.update(tire={}, bt={}, radio={})
     found.clear()
     wanted.clear()
     learn.update(tire=0, bt=0)
@@ -1285,10 +1320,12 @@ def everything(now, hold=None):
         if now - t["seen"] <= (hold or 300):
             out.append({"group": "tire", "label": "Tire sensor", "name": mine["tire"].get(k, ""), "psi": t["psi"], "seen": t["seen"], "mine": k in mine["tire"], "tk": ticket("tire", k),
                         "temp": t["temp"], "band": t["band"], "snr": t["snr"], "info": t["info"], "n": t["n"], **look("", "Tire sensor", "", "tire")})
-    for x in air.values():
+    for k, x in air.items():
         if now - x["seen"] > (hold or 300):
             continue
-        out.append({"group": x["group"], "label": x["label"], "name": "", "n": x["n"], "seen": x["seen"], "mine": False,
+        own = k in mine["radio"]
+        out.append({"group": x["group"], "label": x["label"], "name": mine["radio"].get(k, ""), "n": x["n"], "seen": x["seen"], "mine": own, "kd": "radio", "tk": ticket("radio", k),
+                    **({"use": x.get("use"), "temp": x.get("temp")} if own else {}),
                     "band": x["band"], "snr": x["snr"], "info": x["info"], **look("", x["label"], "", x["group"])})
     return out
 
@@ -1349,6 +1386,7 @@ def snapshot():
                "life": life, "prefs": prefs, "all": everything(now, live_keep()), "bands": bands_on,
                "others": sum(k not in mine["bt"] for k in near),
                "tires": [{"key": k, "name": n, **tires.get(k, {})} for k, n in mine["tire"].items()],
+               "radios": [{"key": k, "name": n, **air.get(k, {"group": "meter" if k.startswith("meter:") else "radio"})} for k, n in mine["radio"].items()],
                "pics": {"logos": len(logo_names), "judge": bool(Image), "found": sum("neat" in v or "mine" in v for k, v in products.items() if not k.startswith("logo:")), "stamp": pics_changed(), "resting": max(0, resting["until"] - now), **image_job}, "log": {"level": prefs["log"], "errors": trouble_count["error"], "warnings": trouble_count["warning"]}, "pages": {"found": sum(bool(v["url"]) for v in found.values()), "left": len(wanted) if prefs["pages"] else 0}, "credits": {k: v for k, v in products.items() if "title" in v},
                "bt": [{"key": k, "name": n, "group": bt.get(k, {}).get("group") or "unknown", "photo": os.path.basename(photo_path("bt", k)) if os.path.exists(photo_path("bt", k)) else "",
                        **look(bt.get(k, {}).get("name") or n, bt.get(k, {}).get("label", ""), bt.get(k, {}).get("maker", ""), bt.get(k, {}).get("group") or "unknown", n), "dbm": bt.get(k, {}).get("dbm"), "seen": bt.get(k, {}).get("seen", 0),
@@ -1525,7 +1563,7 @@ class Web(BaseHTTPRequestHandler):
                             a, b = r[0]
                             for t in ("counts", "types", "my_signal"):
                                 log(f"DELETE FROM {t} WHERE minute BETWEEN ? AND ?", (int(a // 60), int(b // 60)))
-                            for t in ("my_tires", "my_bluetooth"):
+                            for t in ("my_tires", "my_radio", "my_bluetooth"):
                                 log(f"DELETE FROM {t} WHERE ts BETWEEN ? AND ?", (a, b))
                             log("DELETE FROM recordings WHERE id=?", (int(q["id"]),))
                 return self.reply(b"{}")
@@ -1533,7 +1571,7 @@ class Web(BaseHTTPRequestHandler):
                 with lock:
                     c = work["case"]
                     if do == "open" and not c:
-                        pick = {(str(k), str(d)): mine[k][d] for k, d in q["scope"] if k in ("bt", "tire") and d in mine[k]}      # only devices marked as yours
+                        pick = {(str(k), str(d)): mine[k][d] for k, d in q["scope"] if k in OWN and d in mine[k]}      # only devices marked as yours
                         work["case"] = casefile.create(q, pick, bands_on)
                         work["error"] = ""
                         for name, x in (("Radio", radio), ("Bluetooth", blue)):
@@ -1544,7 +1582,7 @@ class Web(BaseHTTPRequestHandler):
                         LOG.info("Case opened")
                     elif c and do == "note" and str(q["text"]).strip():
                         c.note("Examiner's note", str(q["text"]).strip())
-                    elif c and do == "scope" and q["what"] in ("bt", "tire") and (q["key"] in mine[q["what"]] or not q.get("on")):
+                    elif c and do == "scope" and q["what"] in OWN and (q["key"] in mine[q["what"]] or not q.get("on")):
                         c.set_scope(q["what"], q["key"], mine[q["what"]].get(q["key"], ""), q.get("on") is True)
                     elif c and do == "seal":
                         out = c.seal()
@@ -1565,18 +1603,25 @@ class Web(BaseHTTPRequestHandler):
                         raise ValueError                      # seal the case first, so nothing goes missing from it
                     erase(q["what"] == "all")
                 return self.reply(b"{}")
-            assert kind in ("tire", "bt")
+            assert kind in OWN
+            heard = {"tire": tires, "bt": bt, "radio": air}[kind]
             if do == "claim" and not prefs["warned_own"]:
                 raise ValueError                              # the ownership warning has to be accepted first
             if "ticket" in q:                                 # the page never sees the ID of a device that isn't yours
                 with lock:
-                    q["key"] = next(k for k in (tires if kind == "tire" else bt) if ticket(kind, k) == q["ticket"])
+                    q["key"] = next(k for k in heard if ticket(kind, k) == q["ticket"])
+            if kind == "radio" and do == "claim" and "number" in q:       # a meter: only with the number printed on it
+                n = re.sub(r"\D", "", str(q["number"])).lstrip("0")
+                with lock:
+                    q["key"] = next(k for k in air if k.startswith("meter:") and len(n) > 3 and n == k[6:].lstrip("0"))
+            elif kind == "radio" and do == "claim" and q["key"].startswith("meter:") and q["key"] not in mine["radio"]:
+                raise ValueError
             with lock:
-                if do == "learn":
+                if do == "learn" and kind != "radio":
                     learn[kind] = time.time() + LEARN if q.get("on") else 0
-                elif do == "claim" and (q["key"] in (tires if kind == "tire" else bt) or q["key"] in mine[kind]):
+                elif do == "claim" and (q["key"] in heard or q["key"] in mine[kind]):
                     name = first = str(q["name"]).strip()[:40] or "Unnamed"
-                    taken, n = {v for k in ("tire", "bt") for x, v in mine[k].items() if x != q["key"]}, 2
+                    taken, n = {v for k in OWN for x, v in mine[k].items() if x != q["key"]}, 2
                     while name in taken:             # history is kept by name, so every name has to be different
                         name, n = f"{first} {n}", n + 1
                     was = found.get(("page", page_key("", mine[kind].get(q["key"], ""))))
@@ -1600,8 +1645,8 @@ class Web(BaseHTTPRequestHandler):
                 elif do == "forget":
                     on_case("set_scope", kind, q["key"], "", False)
                     mine[kind].pop(q["key"], None)
-                    for x in (bt.get(q["key"], {}),) if kind == "bt" else ():
-                        x.pop("facts", None), x.pop("hist", None)
+                    for f in ("facts", "hist", "raw", "use", "temp") if kind != "tire" else ():
+                        heard.get(q["key"], {}).pop(f, None)
                     save()
                 else:
                     return self.send_error(400)
