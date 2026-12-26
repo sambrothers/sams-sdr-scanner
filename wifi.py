@@ -112,7 +112,7 @@ def security(a):
 
 def findings(aps):
     """What to fix on one of your own networks: [level, problem, evidence, fix]. Only things its broadcasts really show."""
-    out = {}
+    out, aps = {}, list(aps)
 
     def add(level, what, why, fix, a):
         out.setdefault(what, [level, what, why, fix, set()])[4].add(band(a["freq"]))
@@ -133,7 +133,9 @@ def findings(aps):
             add("Low", "No protection against forced disconnects", "It doesn't announce management frame protection", "Turn on protected management frames (802.11w), or WPA3", a)
         if name == "WPA2":
             add("Low", "WPA3 is off", "It announces WPA2 only", "Turn on WPA2/WPA3 if your devices still connect with it", a)
-    rank = {"High": 0, "Medium": 1, "Low": 2}
+        if 2400 < a["freq"] < 2473 and channel(a["freq"]) not in (1, 6, 11):
+            add("Speed", "Uses an in-between 2.4 GHz channel", f"It was heard on channel {', '.join(str(c) for c in sorted({channel(x['freq']) for x in aps if 2400 < x['freq'] < 2473} - {1, 6, 11}))}, which overlaps its neighbors", "Choose channel 1, 6 or 11 if your router lets you. This is about interference, not security", a)
+    rank = {"High": 0, "Medium": 1, "Low": 2, "Speed": 3}
     return [[*x[:4], sorted(x[4], key=float)] for x in sorted(out.values(), key=lambda x: rank[x[0]])]
 
 

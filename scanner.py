@@ -33,7 +33,7 @@ lock = threading.RLock()
 start = time.time()
 radio = {"on": False, "error": "", "heard": 0}
 blue = {"on": False, "error": ""}
-air_wifi = {"on": False, "error": "", "adapter": ""}
+air_wifi = {"on": False, "error": "", "adapter": "", "next": 0}
 nets = {}                                # Wi-Fi networks: name -> {"seen", "dbm", "n", "aps": {access point: what it announces}}
 tires, bt = {}, {}                       # live only, kept in memory
 learn = {"tire": 0, "bt": 0}             # learning is open until this time
@@ -785,9 +785,9 @@ def follow(mac, nest):
 
 
 def rename(mac):
-    """A Nest device ticked before it said what it was is called Google Nest Device. Gives it its proper name, unless you chose one."""
+    """A device ticked before it said what it was has a vague name, such as Google Nest Device. Gives it its proper one, unless you chose a name."""
     name, t = mine["bt"][mac], headed(bt[mac], True)["title"]
-    if work["case"] or not re.fullmatch(r"Google Nest Device( \d+)?", name) or not re.fullmatch(r"Google Nest (?!Device).+", t):
+    if work["case"] or not re.fullmatch(r"(Google Nest|Ricoh Printer or Office) Device( \d+)?", name) or not re.fullmatch(r"Google Nest (?!Device).+|Ricoh GR Camera", t):
         return
     used = set(mine["bt"].values())
     mine["bt"][mac] = next(n for n in (t, *(f"{t} {i}" for i in range(2, 99))) if n not in used)
@@ -1504,13 +1504,18 @@ def on_wifi(aps):
                         "access_points": sorted(({f: a[f] for f in ("bssid", "freq", "privacy", "wps", "locked", "rsn", "wpa")} for a in x["aps"].values()), key=lambda a: a["bssid"])})
 
 
+WAIT = 45                # seconds between Wi-Fi scans
+
+
 def wifi_loop(wanted):
     while not stopping:
+        air_wifi["next"] = 0                     # scanning now
         name = wifi.pick(wanted)
         aps, err = wifi.scan(name) if name else ([], f"There's no Wi-Fi adapter called {wanted}." if wanted else "No Wi-Fi adapter found.")
         air_wifi.update(on=not err, error=err, adapter=name)
         on_wifi(aps)
-        for _ in range(45):
+        air_wifi["next"] = time.time() + WAIT
+        for _ in range(WAIT):
             if stopping:
                 return
             time.sleep(1)
@@ -1573,6 +1578,7 @@ def needle():
                 hide = d.get("group") in classify.HIDDEN and k not in mine["bt"]
                 top = (d["dbm"], "Personal Device" if hide else mine["bt"].get(k) or (headed(d, False)["title"] if d.get("label") else "Unknown Bluetooth Device"))
         return {"top": top, "own": own, "hit": [now - hits[-1][0], hits[-1][1]] if hits else None,
+                "wifi": [max(0, air_wifi["next"] - now), WAIT] if air_wifi["on"] else None,
                 "tune": [radio["tune"][0], now - radio["tune"][1], HOP] if radio.get("tune") else None}
 
 

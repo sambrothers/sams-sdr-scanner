@@ -38,7 +38,7 @@ It shows what devices already broadcast. It doesn't connect to them, unlock anyt
 | **Linux computer** | Yes | Built and tested on a Raspberry Pi 5. Other Debian or Ubuntu computers should work too. |
 | **Bluetooth 4.0 or newer** | For Bluetooth devices | Built into the Raspberry Pi 5 and most laptops. A USB adapter works too. |
 | **Wi-Fi with NetworkManager** | For Wi-Fi networks | Built-in Wi-Fi works. The scanner sees only the bands your adapter supports. |
-| **Second Wi-Fi adapter** | Optional | Leaves your own connection alone while scanning, and can add bands. Being tested with an Alfa AWUS036AXML (2.4, 5 and 6 GHz). |
+| **Second Wi-Fi adapter** | Optional | Leaves your own connection alone while scanning, and can add bands. Tested with an Alfa AWUS036AXML (2.4, 5 and 6 GHz). |
 | **RTL-SDR dongle** | For radio devices | Built and tested with the [RTL-SDR Blog V4](https://www.rtl-sdr.com/). Other RTL-SDR dongles that work with rtl_433 should too. |
 | **Antenna** | With the dongle | The small one that comes with most dongles is fine for 315, 433 and 915 MHz. |
 | **Internet** | Optional | Only for logos, product photos and product pages. |
