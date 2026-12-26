@@ -25,6 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = 8092
 LEARN = 15 * 60          # how long the "which ones are mine?" lists stay open
+CLOSE = -50              # dBm: how strong a phone's signal has to be to count as held next to the antenna
+CHANGED = 180            # seconds before a quiet device that swaps its ID is dropped: it's probably back under a new one
 NEAR = 90                # seconds before a quiet Bluetooth gadget counts as gone
 MINE = os.path.join(HERE, "mine.json")
 lock = threading.RLock()
@@ -53,6 +55,7 @@ except (OSError, ValueError):
 OWN = ("tire", "bt", "radio")            # kinds of device you can mark as yours
 for k_ in OWN:
     mine.setdefault(k_, {})
+mine.setdefault("nest", {})              # your own Nest devices: the fixed ID each one announces -> its Bluetooth ID right now
 
 
 KEEPS = (5, 15, 30, 60, 1440, 10080)      # minutes. The last two are 1 day and 1 week
@@ -734,9 +737,69 @@ def details():
                 x["clue"] = classify.clue(d) if x["group"] in ("unknown", "nest", "smart") else ""
                 # random addresses that start 01 in binary are swapped every few minutes for privacy
                 x["rot"] = (d.get("AddressType") or {}).get("data") == "random" and int(d["Address"]["data"][:2], 16) >> 6 == 1
+                x["classic"] = bool((d.get("Class") or {}).get("data"))
+                if mine["bt"]:
+                    follow(d["Address"]["data"], classify.nest_id(d))
+                    follow_name(d["Address"]["data"])
                 if d["Address"]["data"] in mine["bt"]:
                     x["facts"] = facts(d, x)
                     x["raw"] = {k: d[k]["data"] for k in ("Name", "Alias", "AddressType", "Class", "Appearance", "Icon", "Paired", "TxPower", "UUIDs", "ManufacturerData", "ServiceData") if k in d}
+
+
+def follow(mac, nest):
+    """Keeps up with your own Nest devices when they change their Bluetooth ID. Other people's are never matched up."""
+    if not nest:
+        return
+    old = mine["nest"].get(nest)
+    if mac in mine["bt"]:
+        if old != mac:
+            mine["nest"][nest] = mac
+            save()
+        return
+    now, was = time.time(), bt.get(old, {})
+    if old not in mine["bt"] or now - bt[mac]["seen"] > 30 or now - was.get("seen", 0) < 30:
+        return                                    # not yours, or the old ID is still in use
+    mine["nest"][nest] = mac
+    move(old, mac, f"Matched by the fixed Nest ID it broadcasts, {nest}")
+
+
+PRIVATE = ("phone", "watch", "tag", "computer", *classify.HIDDEN)      # never matched up or grouped by name
+
+
+def plain_name(d):
+    """The name a device broadcasts, without the LE that some makers add."""
+    return re.sub(r"^b?le[-_ ]+|[-_ ]+b?le$", "", (d.get("name") or "").strip().lower())
+
+
+def follow_name(mac):
+    """Picks up your own speaker or streaming box again after it changes its ID. Only by an exact product name, only if nothing else
+    nearby has that name, and only within 10 minutes. The name alone isn't proof, so a case's audit log says how it was matched."""
+    x, now = bt[mac], time.time()
+    name = plain_name(x)
+    if mac in mine["bt"] or not x.get("rot") or len(name) < 4 or x.get("group") in PRIVATE or not look(x["name"], x["label"], x.get("maker", ""), x["group"])["exact"]:
+        return
+    same = [k for k, d in bt.items() if k != mac and plain_name(d) == name]
+    old = [k for k in same if k in mine["bt"]]
+    if len(old) != 1 or not bt[old[0]].get("rot") or not 30 < now - bt[old[0]]["seen"] < 600 or now - x["seen"] > 30 or any(now - bt[k]["seen"] < 600 for k in same if k not in old):
+        return
+    move(old[0], mac, f"Matched by its broadcast name, {x['name']}. No other device with that name had been heard in the last 10 minutes")
+
+
+def move(old, mac, why):
+    now, was = time.time(), bt.get(old, {})
+    name = mine["bt"].pop(old)
+    mine["bt"][mac] = name
+    save()
+    bt[mac].update({k: was[k] for k in ("hist", "here") if k in was})
+    bt.pop(old, None)
+    if os.path.exists(photo_path("bt", old)):
+        os.replace(photo_path("bt", old), photo_path("bt", mac))
+    c = work["case"]
+    if c and ("bt", old) in c.scope:
+        on_case("note", "Bluetooth ID changed", f"{name}: {old} is now {mac}. {why}")
+        on_case("set_scope", "bt", mac, name, True)
+        on_case("set_scope", "bt", old, "", False)
+        on_case("start", mac, bt[mac]["dbm"], None)
 
 
 def detail_loop():
@@ -1145,7 +1208,7 @@ def tidy():
                         if d["here"]:
                             d["here"] = False
                             record("INSERT INTO my_bluetooth VALUES(?,?,?,?)", (now, mine["bt"][mac], "left", d["dbm"]))
-                    elif now - d["seen"] > max(NEAR, live_keep()):
+                    elif now - d["seen"] > (CHANGED if d.get("rot") else max(NEAR, live_keep())):
                         del bt[mac]
             for k, t in list(tires.items()):
                 if k not in mine["tire"] and now - t["seen"] > max(LEARN, live_keep()):
@@ -1280,7 +1343,7 @@ def erase(everything_too):
     count.update(tires=0, meters=0, other=0)
     if not everything_too:
         return
-    mine.update(tire={}, bt={}, radio={})
+    mine.update(tire={}, bt={}, radio={}, nest={})
     found.clear()
     wanted.clear()
     learn.update(tire=0, bt=0)
@@ -1303,11 +1366,39 @@ def wipe():
     find_logos()
 
 
+def twins():
+    """Speakers, TVs and headphones often show up twice: once on Bluetooth Classic, once on Low Energy. Returns {the extra one: the one to show}.
+    Low Energy may swap its ID, so that only counts when there's one of each. Never phones, watches or anything else in PRIVATE."""
+    by, out, swaps, now = collections.defaultdict(lambda: ([], [])), {}, collections.defaultdict(list), time.time()
+    for k, d in bt.items():
+        name = plain_name(d)
+        if len(name) > 3 and "classic" in d and d.get("group") not in PRIVATE:
+            swaps[name].append(k) if d.get("rot") else by[name][d["classic"]].append(k)
+    for low, classic in by.values():
+        alone = len(low) == len(classic) == 1
+        for a in low:
+            for b in classic:
+                x, y = bt[a]["dbm"], bt[b]["dbm"]
+                if b in out or b in out.values() or a in out or a in mine["bt"] and b in mine["bt"]:
+                    continue
+                if a[:14] == b[:14] or alone and (x is None or y is None or abs(x - y) <= 20):       # nearly the same ID, or the only pair with that name
+                    out.update({a: b} if b in mine["bt"] else {b: a})
+    for name, ks in swaps.items():
+        ks = [k for k in ks if now - bt[k]["seen"] <= NEAR] or ks
+        kept = [k for k in by[name][0] + by[name][1] if k not in out] if name in by else []
+        if len(ks) == len(kept) == 1 and not (ks[0] in mine["bt"] and kept[0] in mine["bt"]):
+            a, b = ks[0], kept[0]
+            x, y = bt[a]["dbm"], bt[b]["dbm"]
+            if a not in mine["bt"] and (x is None or y is None or abs(x - y) <= 20):
+                out[a] = b
+    return out
+
+
 def everything(now, hold=None):
     """What is on the air: right now, or with hold, everything from the last hour. IDs are left out on purpose."""
-    out = []
+    out, extra, at = [], twins(), {}
     for k, d in bt.items():
-        if now - d["seen"] <= (hold or NEAR):
+        if now - d["seen"] <= (hold or NEAR) and (now - d["seen"] <= CHANGED or not d.get("rot") or k in mine["bt"]):
             if not d.get("group"):
                 d["group"], d["label"], d["maker"], d["sig"] = classify.classify(d["name"], {})
             own = k in mine["bt"]
@@ -1316,6 +1407,17 @@ def everything(now, hold=None):
                 continue
             out.append({"group": d["group"], "label": d["label"], "sig": d["sig"], "name": mine["bt"].get(k) or (d["name"] if prefs["names"] and hold else classify.polite(d["name"])), "dbm": d["dbm"], "seen": d["seen"], "mine": k in mine["bt"], "tk": ticket("bt", k),
                         "maker": d.get("maker", ""), "clue": d.get("clue", ""), "rot": bool(d.get("rot")), "n": d.get("n", 0), **look(d["name"], d["label"], d.get("maker", ""), d["group"], mine["bt"].get(k, ""))})
+            at[k] = x = out[-1]
+            if x["label"].startswith(("Nest", "Google")) and re.fullmatch(r"[A-Z0-9]{5}", d["name"]):
+                x["code"], x["name"] = d["name"], x["name"] if own else ""          # Nest names such as N041X say less than "Nest Protect smoke alarm"
+    for k, main in extra.items():
+        if k in at and main in at:
+            x, y = at[main], at[k]
+            keep = {f: x[f] for f in ("tk", "mine", "sig")}
+            if x["group"] == "unknown" or not x.get("model") and y.get("model") or not x.get("maker") and y.get("maker") and y["group"] != "unknown":
+                x.update({f: v for f, v in y.items() if f not in ("dbm", "seen", "n", "rot", "clue")}, **keep, name=mine["bt"].get(main) or y["name"] or x["name"])
+            x.update(seen=max(x["seen"], y["seen"]), n=x["n"] + y["n"], both=True, dbm=max((v for v in (x["dbm"], y["dbm"]) if v is not None), default=None))
+            out = [o for o in out if o is not y]
     for k, t in tires.items():
         if now - t["seen"] <= (hold or 300):
             out.append({"group": "tire", "label": "Tire sensor", "name": mine["tire"].get(k, ""), "psi": t["psi"], "seen": t["seen"], "mine": k in mine["tire"], "tk": ticket("tire", k),
@@ -1342,6 +1444,8 @@ def needle():
             if not top or d["dbm"] > top[0]:
                 hide = d.get("group") in classify.HIDDEN and k not in mine["bt"]
                 top = (d["dbm"], "Personal device" if hide else mine["bt"].get(k) or (d["name"] if prefs["names"] else classify.polite(d["name"])) or d.get("label") or "Unknown Bluetooth")
+                if re.fullmatch(r"[A-Z0-9]{5}", top[1]) and str(d.get("label")).startswith(("Nest", "Google")) and not hide:
+                    top = (top[0], d["label"])
         return {"top": top, "own": own, "hit": [now - hits[-1][0], hits[-1][1]] if hits else None}
 
 
@@ -1390,7 +1494,7 @@ def snapshot():
                "pics": {"logos": len(logo_names), "judge": bool(Image), "found": sum("neat" in v or "mine" in v for k, v in products.items() if not k.startswith("logo:")), "stamp": pics_changed(), "resting": max(0, resting["until"] - now), **image_job}, "log": {"level": prefs["log"], "errors": trouble_count["error"], "warnings": trouble_count["warning"]}, "pages": {"found": sum(bool(v["url"]) for v in found.values()), "left": len(wanted) if prefs["pages"] else 0}, "credits": {k: v for k, v in products.items() if "title" in v},
                "bt": [{"key": k, "name": n, "group": bt.get(k, {}).get("group") or "unknown", "photo": os.path.basename(photo_path("bt", k)) if os.path.exists(photo_path("bt", k)) else "",
                        **look(bt.get(k, {}).get("name") or n, bt.get(k, {}).get("label", ""), bt.get(k, {}).get("maker", ""), bt.get(k, {}).get("group") or "unknown", n), "dbm": bt.get(k, {}).get("dbm"), "seen": bt.get(k, {}).get("seen", 0),
-                       "here": k in near, "maker": bt.get(k, {}).get("maker", ""), "label": bt.get(k, {}).get("label", ""), "rot": bool(bt.get(k, {}).get("rot")),
+                       "here": k in near, "maker": bt.get(k, {}).get("maker", ""), "label": bt.get(k, {}).get("label", ""), "rot": bool(bt.get(k, {}).get("rot")), "nest": k in mine["nest"].values(),
                        "n": bt.get(k, {}).get("n", 0), "facts": bt.get(k, {}).get("facts", []), "hist": [[int(now // 60) - a, b] for a, b in bt.get(k, {}).get("hist", ())]} for k, n in mine["bt"].items()]}
         out["earlier"] = earlier(now, out["all"])
         if learn["tire"] > now:           # only sensors heard since you pressed the button
@@ -1400,7 +1504,7 @@ def snapshot():
         if learn["bt"] > now:             # anything with a name, plus unnamed things in the room with you
             private = lambda d: d.get("group") in classify.HIDDEN
             out["pickBt"] = sorted(({"key": k, "name": "" if private(d) else d["name"], "dbm": d["dbm"], "label": "Personal device" if private(d) else d.get("label", ""),
-                                     "rot": bool(d.get("rot"))} for k, d in near.items()
+                                     "rot": bool(d.get("rot")), "phone": d.get("group") == "phone"} for k, d in near.items()
                                     if k not in mine["bt"] and d["dbm"] is not None and (d["name"] or d["dbm"] >= -70)), key=lambda d: (d["rot"], -d["dbm"]))[:40]
     return out
 
@@ -1607,6 +1711,13 @@ class Web(BaseHTTPRequestHandler):
             heard = {"tire": tires, "bt": bt, "radio": air}[kind]
             if do == "claim" and not prefs["warned_own"]:
                 raise ValueError                              # the ownership warning has to be accepted first
+            if do == "nearest":                               # phones all look alike, so only the one held next to the antenna can be checked
+                with lock:
+                    now = time.time()
+                    near = sorted(((d["dbm"], k) for k, d in bt.items() if kind == "bt" and d.get("group") == "phone" and k not in mine["bt"] and d["dbm"] is not None and now - d["seen"] < 15), reverse=True)
+                    if not prefs["warned_own"] or not near or near[0][0] < CLOSE or len(near) > 1 and near[0][0] - near[1][0] < 8:
+                        raise ValueError
+                    q["key"], do = near[0][1], "claim"
             if "ticket" in q:                                 # the page never sees the ID of a device that isn't yours
                 with lock:
                     q["key"] = next(k for k in heard if ticket(kind, k) == q["ticket"])
@@ -1645,6 +1756,7 @@ class Web(BaseHTTPRequestHandler):
                 elif do == "forget":
                     on_case("set_scope", kind, q["key"], "", False)
                     mine[kind].pop(q["key"], None)
+                    mine["nest"] = {n: k for n, k in mine["nest"].items() if k in mine["bt"]}
                     for f in ("facts", "hist", "raw", "use", "temp") if kind != "tire" else ():
                         heard.get(q["key"], {}).pop(f, None)
                     save()

@@ -139,9 +139,18 @@ def nest(d):
     """The model number a Nest device announces, if it does."""
     for u, v in ((d.get("ServiceData") or {}).get("data") or {}).items():
         b = (v or {}).get("data") or []
-        # length, type 1, version (2 bytes), vendor 0x235A, model. The rest is its serial-like ID, which is ignored.
+        # length, type 1, version (2 bytes), vendor 0x235A, model. The rest is its serial-like ID: see nest_id.
         if u.lower().startswith("0000feaf-") and len(b) >= 8 and b[1] == 1 and b[4:6] == [0x5A, 0x23]:
             return NEST.get(b[6] | b[7] << 8)
+
+
+def nest_id(d):
+    """The fixed ID a Nest device announces. Only for devices marked as yours, to follow them when their Bluetooth ID changes."""
+    for u, v in ((d.get("ServiceData") or {}).get("data") or {}).items():
+        b = (v or {}).get("data") or []
+        if u.lower().startswith("0000feaf-") and len(b) >= 16 and b[1] == 1 and b[4:6] == [0x5A, 0x23] and any(b[8:16]):
+            return bytes(b[8:16]).hex()
+    return ""
 
 
 # Police equipment can give away where an officer is, so it's only ever shown as "Personal device".
