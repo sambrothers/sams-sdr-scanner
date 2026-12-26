@@ -353,7 +353,7 @@ SITES = {classify.slug(k): v for k, v in {
     "Hyundai": "www.hyundaiusa.com", "JBL": "www.jbl.com", "Kia": "www.kia.com", "Kwikset": "www.kwikset.com", "LG": "www.lg.com", "LIFX": "www.lifx.com", "LaMetric": "lametric.com", "Levoit": "levoit.com", "Logitech": "www.logitech.com",
     "Microsoft": "www.microsoft.com", "NVIDIA": "www.nvidia.com", "Nintendo": "www.nintendo.com", "Nissan": "www.nissanusa.com", "Notta": "www.notta.ai", "Philips Hue": "www.philips-hue.com", "PlayStation": "www.playstation.com",
     "Ring": "ring.com", "Roku": "www.roku.com", "Samsung": "www.samsung.com", "Schlage": "www.schlage.com", "Sonos": "www.sonos.com", "Sony": "www.sony.com", "Subaru": "www.subaru.com", "Tesla": "www.tesla.com", "Tile": "www.tile.com",
-    "Toyota": "www.toyota.com", "Tuya": "www.tuya.com", "Volvo": "www.volvocars.com", "WHOOP": "www.whoop.com", "Whisker": "www.litter-robot.com", "Wyze": "www.wyze.com", "Yale": "shopyalehome.com", "ecobee": "www.ecobee.com", "iRobot": "www.irobot.com"}.items()}
+    "Toyota": "www.toyota.com", "Tuya": "www.tuya.com", "Volvo": "www.volvocars.com", "WHOOP": "www.whoop.com", "Whisker": "www.litter-robot.com", "Wyze": "www.wyze.com", "Yale": "shopyalehome.com", "ecobee": "www.ecobee.com", "iRobot": "www.irobot.com", "iHome": "www.ihome.com"}.items()}
 
 
 # Product pages worth going straight to
@@ -700,7 +700,7 @@ def radio_kind(r):
         return "alarm", "Alarm or door sensor"
     if any(k in r for k in ("temperature_C", "temperature_F", "humidity", "wind_avg_km_h", "rain_mm")):
         return "weather", "Weather or temperature sensor"
-    return "radio", "Other radio gadget"
+    return "radio", "Other radio device"
 
 
 def meter_id(r):
@@ -1278,6 +1278,7 @@ def earlier(now, shown):
     out = [dict(zip(("group", "label", "maker", "model", "day", "most"), r)) for r in found if r[:4] not in live]
     for x in out:
         e = exact(x["group"], x["label"], x["maker"], x["model"])
+        x["title"], x["code"] = classify.heading("", x["label"], x["maker"], x["model"])
         x.update(links(x["maker"], e, classify.slug(e), ask=x["group"] != "health"))
     return out
 
@@ -1394,39 +1395,44 @@ def twins():
     return out
 
 
+def headed(d, own, show=False):
+    """What a Bluetooth device is, and its model or ID."""
+    b, _ = classify.brand(d["name"], d["label"], d.get("maker", ""))
+    t, code = classify.heading(d["name"] if own or show else classify.polite(d["name"]), d["label"], b, classify.model(d["name"], b))
+    return {"title": t, "code": code if own or d["group"] != "watch" else ""}       # a band's number could identify whoever wears it
+
+
 def everything(now, hold=None):
     """What is on the air: right now, or with hold, everything from the last hour. IDs are left out on purpose."""
     out, extra, at = [], twins(), {}
     for k, d in bt.items():
-        if now - d["seen"] <= (hold or NEAR) and (now - d["seen"] <= CHANGED or not d.get("rot") or k in mine["bt"]):
+        if hold and k in mine["bt"] and d["seen"] or now - d["seen"] <= (hold or NEAR) and (now - d["seen"] <= CHANGED or not d.get("rot") or k in mine["bt"]):
             if not d.get("group"):
                 d["group"], d["label"], d["maker"], d["sig"] = classify.classify(d["name"], {})
             own = k in mine["bt"]
             if d["group"] in classify.HIDDEN and not own:     # other people's health and police equipment is none of our business
-                out.append({"group": "personal", "label": "Personal device", "name": "", "dbm": d["dbm"], "seen": d["seen"], "mine": False, "maker": "", "rot": False, "n": d.get("n", 0)})
+                out.append({"group": "personal", "label": "Personal device", "name": "", "title": "Personal Device", "code": "", "dbm": d["dbm"], "seen": d["seen"], "mine": False, "maker": "", "rot": False, "n": d.get("n", 0)})
                 continue
-            out.append({"group": d["group"], "label": d["label"], "sig": d["sig"], "name": mine["bt"].get(k) or (d["name"] if prefs["names"] and hold else classify.polite(d["name"])), "dbm": d["dbm"], "seen": d["seen"], "mine": k in mine["bt"], "tk": ticket("bt", k),
+            out.append({"group": d["group"], "label": d["label"], "sig": d["sig"], "name": mine["bt"].get(k, ""), **headed(d, own, prefs["names"] and hold), "dbm": d["dbm"], "seen": d["seen"], "mine": k in mine["bt"], "tk": ticket("bt", k),
                         "maker": d.get("maker", ""), "clue": d.get("clue", ""), "rot": bool(d.get("rot")), "n": d.get("n", 0), **look(d["name"], d["label"], d.get("maker", ""), d["group"], mine["bt"].get(k, ""))})
-            at[k] = x = out[-1]
-            if x["label"].startswith(("Nest", "Google")) and re.fullmatch(r"[A-Z0-9]{5}", d["name"]):
-                x["code"], x["name"] = d["name"], x["name"] if own else ""          # Nest names such as N041X say less than "Nest Protect smoke alarm"
+            at[k] = out[-1]
     for k, main in extra.items():
         if k in at and main in at:
             x, y = at[main], at[k]
             keep = {f: x[f] for f in ("tk", "mine", "sig")}
             if x["group"] == "unknown" or not x.get("model") and y.get("model") or not x.get("maker") and y.get("maker") and y["group"] != "unknown":
-                x.update({f: v for f, v in y.items() if f not in ("dbm", "seen", "n", "rot", "clue")}, **keep, name=mine["bt"].get(main) or y["name"] or x["name"])
+                x.update({f: v for f, v in y.items() if f not in ("dbm", "seen", "n", "rot", "clue")}, **keep, name=mine["bt"].get(main, ""))
             x.update(seen=max(x["seen"], y["seen"]), n=x["n"] + y["n"], both=True, dbm=max((v for v in (x["dbm"], y["dbm"]) if v is not None), default=None))
             out = [o for o in out if o is not y]
     for k, t in tires.items():
-        if now - t["seen"] <= (hold or 300):
-            out.append({"group": "tire", "label": "Tire sensor", "name": mine["tire"].get(k, ""), "psi": t["psi"], "seen": t["seen"], "mine": k in mine["tire"], "tk": ticket("tire", k),
+        if hold and k in mine["tire"] or now - t["seen"] <= (hold or 300):
+            out.append({"group": "tire", "label": "Tire sensor", "title": "Tire Sensor", "code": "", "name": mine["tire"].get(k, ""), "psi": t["psi"], "seen": t["seen"], "mine": k in mine["tire"], "tk": ticket("tire", k),
                         "temp": t["temp"], "band": t["band"], "snr": t["snr"], "info": t["info"], "n": t["n"], **look("", "Tire sensor", "", "tire")})
     for k, x in air.items():
-        if now - x["seen"] > (hold or 300):
+        if now - x["seen"] > (hold or 300) and not (hold and k in mine["radio"]):
             continue
         own = k in mine["radio"]
-        out.append({"group": x["group"], "label": x["label"], "name": mine["radio"].get(k, ""), "n": x["n"], "seen": x["seen"], "mine": own, "kd": "radio", "tk": ticket("radio", k),
+        out.append({"group": x["group"], "label": x["label"], "title": classify.heading("", x["label"], "", "")[0], "code": (k[6:] if k.startswith("meter:") else "") if own else "", "name": mine["radio"].get(k, ""), "n": x["n"], "seen": x["seen"], "mine": own, "kd": "radio", "tk": ticket("radio", k),
                     **({"use": x.get("use"), "temp": x.get("temp")} if own else {}),
                     "band": x["band"], "snr": x["snr"], "info": x["info"], **look("", x["label"], "", x["group"])})
     return out
@@ -1443,16 +1449,14 @@ def needle():
                 own[k] = d["dbm"]
             if not top or d["dbm"] > top[0]:
                 hide = d.get("group") in classify.HIDDEN and k not in mine["bt"]
-                top = (d["dbm"], "Personal device" if hide else mine["bt"].get(k) or (d["name"] if prefs["names"] else classify.polite(d["name"])) or d.get("label") or "Unknown Bluetooth")
-                if re.fullmatch(r"[A-Z0-9]{5}", top[1]) and str(d.get("label")).startswith(("Nest", "Google")) and not hide:
-                    top = (top[0], d["label"])
+                top = (d["dbm"], "Personal Device" if hide else mine["bt"].get(k) or (headed(d, False)["title"] if d.get("label") else "Unknown Bluetooth Device"))
         return {"top": top, "own": own, "hit": [now - hits[-1][0], hits[-1][1]] if hits else None}
 
 
 # Kinds that were sorted differently before: old label -> new category and label (None: drop it)
-RESORTED = {"Google Nest gadget": ("nest", "Google Nest gadget"), "Google device": ("nest", "Google gadget"), "LaMetric clock": ("smart", "LaMetric clock"), "HomeKit accessory": ("smart", "HomeKit accessory"),
+RESORTED = {"Google Nest device": ("nest", "Google Nest device"), "Google device": ("nest", "Google device"), "LaMetric clock": ("smart", "LaMetric clock"), "HomeKit accessory": ("smart", "HomeKit accessory"),
             "Smart light": ("light", "Smart light"), "Car (Tesla)": ("vehicle", "Tesla"), "Windows computer": ("computer", "Windows computer"), "AirPlay speaker or Apple TV": ("tv", "AirPlay speaker or Apple TV"),
-            "Etekcity device": ("smart", "Smart home gadget"), "Qingdao Haier Technology device": ("appliance", "Appliance"), "Ricoh Company device": ("office", "Printer or office device"),
+            "Etekcity device": ("smart", "Smart home device"), "Qingdao Haier Technology device": ("appliance", "Appliance"), "Ricoh Company device": ("office", "Printer or office device"),
             "Bluetooth SIG Specification Reserved Def device": None}
 
 
@@ -1461,7 +1465,12 @@ def resort():
     c = db()
     try:
         with c:
+            c.execute("UPDATE OR REPLACE day_kinds SET label=replace(label, 'gadget', 'device') WHERE label LIKE '%gadget%'")
             for g, label, first, most in c.execute("SELECT * FROM life_list").fetchall():
+                if "gadget" in label:
+                    c.execute("DELETE FROM life_list WHERE kind=? AND label=?", (g, label))
+                    label = label.replace("gadget", "device")
+                    c.execute("INSERT INTO life_list VALUES(?,?,?,?) ON CONFLICT(kind, label) DO UPDATE SET most=max(most, excluded.most), first_day=min(first_day, excluded.first_day)", (g, label, first, most))
                 new = RESORTED.get(label, (g, label)) if g in ("home", "smart", "phone", "audio", "unknown") else (g, label)
                 if new == (g, label):
                     continue
@@ -1494,7 +1503,7 @@ def snapshot():
                "pics": {"logos": len(logo_names), "judge": bool(Image), "found": sum("neat" in v or "mine" in v for k, v in products.items() if not k.startswith("logo:")), "stamp": pics_changed(), "resting": max(0, resting["until"] - now), **image_job}, "log": {"level": prefs["log"], "errors": trouble_count["error"], "warnings": trouble_count["warning"]}, "pages": {"found": sum(bool(v["url"]) for v in found.values()), "left": len(wanted) if prefs["pages"] else 0}, "credits": {k: v for k, v in products.items() if "title" in v},
                "bt": [{"key": k, "name": n, "group": bt.get(k, {}).get("group") or "unknown", "photo": os.path.basename(photo_path("bt", k)) if os.path.exists(photo_path("bt", k)) else "",
                        **look(bt.get(k, {}).get("name") or n, bt.get(k, {}).get("label", ""), bt.get(k, {}).get("maker", ""), bt.get(k, {}).get("group") or "unknown", n), "dbm": bt.get(k, {}).get("dbm"), "seen": bt.get(k, {}).get("seen", 0),
-                       "here": k in near, "maker": bt.get(k, {}).get("maker", ""), "label": bt.get(k, {}).get("label", ""), "rot": bool(bt.get(k, {}).get("rot")), "nest": k in mine["nest"].values(),
+                       "here": k in near, "maker": bt.get(k, {}).get("maker", ""), "label": bt.get(k, {}).get("label", ""), "rot": bool(bt.get(k, {}).get("rot")), **(headed(bt[k], True) if bt.get(k, {}).get("label") else {"title": "", "code": ""}), "nest": k in mine["nest"].values(),
                        "n": bt.get(k, {}).get("n", 0), "facts": bt.get(k, {}).get("facts", []), "hist": [[int(now // 60) - a, b] for a, b in bt.get(k, {}).get("hist", ())]} for k, n in mine["bt"].items()]}
         out["earlier"] = earlier(now, out["all"])
         if learn["tire"] > now:           # only sensors heard since you pressed the button
@@ -1503,7 +1512,7 @@ def snapshot():
                                       key=lambda t: (-t["n"], -(t["rssi"] or -99)))[:12]
         if learn["bt"] > now:             # anything with a name, plus unnamed things in the room with you
             private = lambda d: d.get("group") in classify.HIDDEN
-            out["pickBt"] = sorted(({"key": k, "name": "" if private(d) else d["name"], "dbm": d["dbm"], "label": "Personal device" if private(d) else d.get("label", ""),
+            out["pickBt"] = sorted(({"key": k, "name": "" if private(d) else d["name"], **({"title": "Personal Device", "code": ""} if private(d) or not d.get("label") else headed(d, False)), "dbm": d["dbm"], "label": "Personal device" if private(d) else d.get("label", ""),
                                      "rot": bool(d.get("rot")), "phone": d.get("group") == "phone"} for k, d in near.items()
                                     if k not in mine["bt"] and d["dbm"] is not None and (d["name"] or d["dbm"] >= -70)), key=lambda d: (d["rot"], -d["dbm"]))[:40]
     return out

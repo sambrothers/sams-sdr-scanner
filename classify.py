@@ -12,9 +12,9 @@ with open(os.path.join(HERE, "lookup.json"), encoding="utf-8") as f:
     LOOKUP = json.load(f)
 
 # id: (title, color family)
-CATS = {"tire": ("Tire sensors", 2), "meter": ("Utility meters", 3), "weather": ("Weather and temperature sensors", 4), "remote": ("Remotes and sensors", 4), "radio": ("Other radio gadgets", 4),
+CATS = {"tire": ("Tire sensors", 2), "meter": ("Utility meters", 3), "weather": ("Weather and temperature sensors", 4), "remote": ("Remotes and sensors", 4), "radio": ("Other radio devices", 4),
         "lock": ("Locks", 5), "camera": ("Cameras and doorbells", 5), "alarm": ("Smoke and security alarms", 5), "garage": ("Garage doors and gates", 5),
-        "light": ("Lights", 6), "climate": ("Heating, cooling and air", 6), "appliance": ("Appliances", 6), "nest": ("Google and Nest", 6), "smart": ("Other smart home", 6), "home": ("Home gadgets", 6),
+        "light": ("Lights", 6), "climate": ("Heating, cooling and air", 6), "appliance": ("Appliances", 6), "nest": ("Google and Nest", 6), "smart": ("Other smart home", 6), "home": ("Home devices", 6),
         "tv": ("TVs and streaming", 7), "audio": ("Speakers and earbuds", 7), "phone": ("Phones and tablets", 1), "computer": ("Computers and accessories", 1), "office": ("Printers and office", 1),
         "watch": ("Watches and fitness", 1), "vehicle": ("Cars and vehicles", 2), "tag": ("Trackers and beacons", 5), "health": ("My health devices", 1), "police": ("My police equipment", 0), "personal": ("Personal devices", 0), "unknown": ("Not identified", 0)}
 NAMES = [("smart", "Smart plug", r"_H50[89]\d(_|$)"), ("audio", "Bose SoundLink Flex", r"flex soundlink|soundlink flex"), ("tv", "NVIDIA Shield", r"\bshield\b"), ("audio", "Bose SoundLink", r"soundlink"), ("climate", "Humidifier", r"^LUH-|humidif"), ("watch", "WHOOP band", r"whoop"), ("office", "Voice recorder", r"notta"),
@@ -24,7 +24,7 @@ NAMES = [("smart", "Smart plug", r"_H50[89]\d(_|$)"), ("audio", "Bose SoundLink 
          ("alarm", "Smoke or security alarm", r"smoke|first alert|kidde|simplisafe|\badt\b|alarm|protect"),
          ("tag", "Tracker tag", r"\btile\b|airtag|smarttag|chipolo|tracker|pebblebee"),
          ("vehicle", "Tesla", r"^S[0-9a-f]{16}C$"), ("vehicle", "Car", r"\b(ford|toyota|honda|bmw|audi|subaru|kia|hyundai|jeep|volvo|chevy|nissan|mazda|lexus|rivian|carplay|obd|vlink)\b"),
-         ("light", "LED light strip", r"elk-|bledom|triones|ledble|melk"), ("light", "Smart light", r"govee_h[67]|ihoment|\bhue\b|lifx|\blight|\blamp|\bbulb|\bled\b|lumary|nanoleaf|wiz_"),
+         ("climate", "GoveeLife fan", r"(?:govee_|ihoment_|gv)h71[01]\d"), ("climate", "GoveeLife air purifier", r"(?:govee_|ihoment_|gv)h712\d"), ("climate", "GoveeLife heater", r"(?:govee_|ihoment_|gv)h713[0-5]"), ("climate", "GoveeLife humidifier", r"(?:govee_|ihoment_|gv)h71(?:4\d|60)"), ("climate", "GoveeLife dehumidifier", r"(?:govee_|ihoment_|gv)h715[01]"), ("appliance", "GoveeLife kettle", r"(?:govee_|ihoment_|gv)h717[13]"), ("appliance", "GoveeLife ice maker", r"(?:govee_|ihoment_|gv)h7172"), ("appliance", "GoveeLife appliance", r"(?:govee_|ihoment_|gv)h71"), ("light", "LED light strip", r"elk-|bledom|triones|ledble|melk"), ("light", "Smart light", r"govee_h[67]|ihoment|\bhue\b|lifx|\blight|\blamp|\bbulb|\bled\b|lumary|nanoleaf|wiz_"),
          ("climate", "Thermostat, fan or air cleaner", r"ecobee|thermostat|levoit|vesync|humidif|purif|dyson|\bfan\b|hvac|sensibo"),
          ("weather", "Temperature sensor", r"govee_h5|gvh5|thermobeacon|\btp3\d\d|lywsd|ruuvi|inkbird|\batc_"),
          ("appliance", "Appliance", r"\[lg\] ?(dryer|washer|fridge|refrig|oven|range|dish|styler)|litter|fridge|refrigerat|washer|dryer|\boven\b|dishwash|roomba|irobot|roborock|vacuum|instant pot|joule|coffee|toothbrush|oral-b|sonicare"),
@@ -34,16 +34,16 @@ NAMES = [("smart", "Smart plug", r"_H50[89]\d(_|$)"), ("audio", "Bose SoundLink 
          ("phone", "Phone or tablet", r"iphone|ipad|galaxy [saz]\d|pixel \d|\bphone\b|tablet"),
          ("computer", "Computer or accessory", r"macbook|laptop|desktop|\bimac\b|surface|keyboard|mouse|trackpad|\bmx \w+|xbox|dualsense|controller|joy-con|steam"),
          ("office", "Printer or office device", r"printer|brother|epson|canon|\bhp |officejet|laserjet|envy|dymo|notta"),
-         ("smart", "LaMetric clock", r"^LM\d{3,}$"), ("smart", "Smart home gadget", r"nest|homgar|tuya|wyze|\bplug\b|\bswitch\b|smartthings|aqara|eve ")]
+         ("smart", "LaMetric clock", r"^LM\d{3,}$"), ("smart", "Smart home device", r"nest|homgar|tuya|wyze|\bplug\b|\bswitch\b|smartthings|aqara|eve ")]
 # official Bluetooth type number -> category. Anything missing here gets a category of its own.
 LOOKS = {1: "phone", 2: "computer", 3: "watch", 4: "smart", 5: "tv", 6: "remote", 8: "tag", 9: "tag", 10: "audio", 12: "weather", 15: "computer", 17: "watch", 18: "watch",
          19: "smart", 21: "smart", 22: "light", 23: "climate", 24: "climate", 25: "climate", 26: "climate", 27: "climate", 28: "lock", 30: "smart", 31: "light", 32: "smart",
          33: "audio", 34: "audio", 35: "vehicle", 36: "appliance", 37: "audio", 39: "tv", 40: "tv", **{n: "health" for n in (13, 14, 16, 41, 49, 50, 51, 52, 53, 54, 55)}}
-APPLE = {0x02: ("tag", "Beacon"), 0x06: ("smart", "HomeKit accessory"), 0x07: ("audio", "Apple earbuds"), 0x09: ("tv", "AirPlay speaker or Apple TV"), 0x12: ("tag", "Find My tag or gadget"),
+APPLE = {0x02: ("tag", "Beacon"), 0x06: ("smart", "HomeKit accessory"), 0x07: ("audio", "Apple earbuds"), 0x09: ("tv", "AirPlay speaker or Apple TV"), 0x12: ("tag", "Find My tag or device"),
          0x0B: ("watch", "Apple Watch"), **{n: ("phone", "Apple phone, tablet or computer") for n in (0x0C, 0x0D, 0x0E, 0x0F, 0x10)}}
 SERVICES = [("fd5a", "tag", "Samsung tracker tag"), ("feed", "tag", "Tile tracker"), ("feaa", "tag", "Beacon"), ("fe2c", "audio", "Earbuds or speaker"), ("fe07", "audio", "Sonos speaker"),
-            ("fe24", "lock", "August smart lock"), ("fd6f", "phone", "Phone"), ("fef3", "phone", "Android phone"), ("feaf", "nest", "Google Nest gadget"), ("feb0", "nest", "Google Nest gadget"), ("fe9f", "nest", "Google gadget"), ("fea0", "nest", "Google gadget"),
-            ("fff6", "smart", "Matter home gadget"), ("a201", "smart", "Tuya home gadget"), ("fd50", "smart", "Tuya home gadget"), ("fe0f", "light", "Philips Hue light"), ("fcd2", "weather", "Sensor"),
+            ("fe24", "lock", "August smart lock"), ("fd6f", "phone", "Phone"), ("fef3", "phone", "Android phone"), ("feaf", "nest", "Google Nest device"), ("feb0", "nest", "Google Nest device"), ("fe9f", "nest", "Google device"), ("fea0", "nest", "Google device"),
+            ("fff6", "smart", "Matter home device"), ("a201", "smart", "Tuya home device"), ("fd50", "smart", "Tuya home device"), ("fe0f", "light", "Philips Hue light"), ("fcd2", "weather", "Sensor"),
             ("181a", "weather", "Environment sensor"), ("1816", "watch", "Cycling sensor"), ("1812", "computer", "Keyboard, mouse or controller"), ("184e", "audio", "Bluetooth audio"), ("110b", "audio", "Speaker or headphones"),
             *((u, "health", "Health device") for u in ("1808", "1809", "180d", "1810", "181d", "181f", "1822", "183a", "fdf0"))]
 MAKERS = [("lock", "Smart lock", r"assa abloy|allegion|master lock|sentrilock|salto|mul-t-lock|igloohome|tedee|\byale\b|dormakaba|\block\b"),
@@ -52,7 +52,7 @@ MAKERS = [("lock", "Smart lock", r"assa abloy|allegion|master lock|sentrilock|sa
           ("watch", "Watch or fitness band", r"garmin|fitbit|polar electro|suunto|whoop|huami|fossil|peloton|wahoo"), ("light", "Smart light", r"signify|lifx|lutron|lighting|nanoleaf|ledvance"),
           ("tag", "Tracker tag", r"^tile|chipolo|pebblebee"), ("climate", "Thermostat, fan or air cleaner", r"ecobee|resideo|honeywell|dyson|sensibo"), ("vehicle", "Car", r"bmw|volkswagen|tesla|ford motor|toyota|general motors|daimler|mercedes|volvo|honda|nissan|hyundai|rivian|automotive"),
           ("camera", "Camera or doorbell", r"gopro|ring llc|arlo|axis comm"), ("office", "Printer or office device", r"\bhp\b|canon|epson|brother|zebra|ricoh|xerox|lexmark|kyocera"), ("computer", "Computer or accessory", r"microsoft|logitech|razer|nintendo|valve|dell"),
-          ("tv", "TV or appliance", r"^lg elec|^lg$|roku|vizio"), ("appliance", "Appliance", r"procter|whirlpool|irobot|miele|bsh|samsung sds|haier|electrolux|weber-stephen|sharkninja|de'?longhi"), ("weather", "Sensor", r"ruuvi|sensirion"), ("nest", "Google Nest gadget", r"^nest labs"), ("nest", "Google gadget", r"^google"), ("smart", "Smart home gadget", r"tuya|amazon|etekcity|eve systems|allterco|aqara|leviton|wyze|anker"),
+          ("tv", "TV or appliance", r"^lg elec|^lg$|roku|vizio"), ("appliance", "Appliance", r"procter|whirlpool|irobot|miele|bsh|samsung sds|haier|electrolux|weber-stephen|sharkninja|de'?longhi"), ("weather", "Sensor", r"ruuvi|sensirion"), ("nest", "Google Nest device", r"^nest labs"), ("nest", "Google device", r"^google"), ("smart", "Smart home device", r"tuya|amazon|etekcity|eve systems|allterco|aqara|leviton|wyze|anker"),
           ("phone", "Samsung device", r"samsung electronics")]
 # Nest devices announce a model number. Numbers are from Nest's own open-source Weave code.
 NEST = {**dict.fromkeys((1, 2, 3, 4, 0x0A, 0x0B, 0x14, 0x15), ("climate", "Nest Thermostat")), **dict.fromkeys((6, 7, 0x0F), ("climate", "Nest heating control")),
@@ -153,6 +153,55 @@ def nest_id(d):
     return ""
 
 
+SHORT = {"Nest Protect smoke alarm": "Nest Protect", "Garage door opener": "Garage Opener", "HomeKit garage door": "HomeKit Garage Opener", "Unknown Bluetooth": "Unknown Bluetooth Device", "LaMetric clock": "LaMetric Time Clock"}
+SMALL = {"or", "and", "of", "a"}
+FILLER = {"webos", "tv", "myq", "ble", "le", "smart", "device", "ihoment", "gvh", "gv"}       # words in broadcast names that say nothing extra
+
+
+def tv(brand_name, model_name):
+    """'77" OLED TV' from OLED77C3AUA. Only what the model number really says: the 85 in QNED85AQA is a series, not a size."""
+    kind = next((k for k in ("OLED", "QNED", "NANO") if brand_name == "LG" and k in model_name.upper()), "").replace("NANO", "NanoCell")
+    size = re.match({"LG": r"(?:OLED)?(\d\d)", "Samsung": r"(?:QN|UN|KQ|QE|UE)(\d\d)", "Sony": r"(?:XR|KD|K)-?(\d\d)"}.get(brand_name, r"(?!)"), model_name, re.I)
+    size = f'{size[1]}"' if size and 24 <= int(size[1]) <= 98 else ""
+    return " ".join(x for x in (size, kind, "TV") if x)
+
+
+def heading(name, label, brand_name, model_name):
+    """(what it is, its model or ID), the same way for every device: ('Schlage Smart Lock', '0011B8B2'), ('LG TV', 'OLED77C3AUA').
+    name is what it broadcasts. The second part isn't called a serial number, because often it's only part of an ID."""
+    t = SHORT.get(label, label)
+    if t.startswith("TV or") and re.search(r"\btv\b|bravia|webos", name, re.I):
+        t = tv(brand_name, model_name)
+    t = " ".join(w if w.lower() in SMALL and i or re.search(r"[A-Z]", w) else w[:1].upper() + w[1:] for i, w in enumerate(t.split()))
+    if brand_name and label == "Unknown Bluetooth":
+        t = f"{brand_name} Device"
+    first = model_name.split()[0] if model_name else ""
+    if first.isalpha() and not first.isupper():                 # a product name, such as Flip 6 or SoundLink Flex, not a number
+        t, model_name = model_name, ""
+    if brand_name and brand_name.lower() == t.lower():
+        t += " Car" if brand_name in CARS else " Device"
+    elif brand_name and not re.search(rf"\b{re.escape(brand_name)}(?:Life)?\b", t, re.I):
+        t = f"{brand_name} {t}"
+    rest = name.replace(model_name, " ") if model_name else name
+    rest = re.sub(r"^\[[^\]]*\]", " ", rest)
+    if brand_name:
+        rest = re.sub(rf"(?i)(?<![a-z]){re.escape(brand_name)}(?![a-z])", " ", rest)
+    known = {w.lower() for w in re.split(r"[\s_\-]+", t)} | FILLER
+    if model_name:
+        known |= {w.lower() for w in re.split(r"[\s_\-]+", model_name)}
+    left = [w for w in re.split(r"[\s_\-]+", rest) if w and w.lower() not in known]
+    if any(re.fullmatch(r"[^\W\d_]*[a-z][^\W\d_]*(['’]s)?", w) and len(w) > 2 for w in left):      # someone named it, so keep that whole
+        left = [name]
+    elif left == [w for w in re.split(r"[\s_\-]+", name) if w]:
+        left = [name] if left else []
+    return t, ", ".join(x for x in (model_name, " ".join(left)) if x)
+
+
+CARS = {"Tesla", "Ford", "Toyota", "Honda", "BMW", "Audi", "Hyundai", "Kia", "Subaru", "Nissan", "Volvo"}
+
+# Health devices that can be told by their own name, even when they don't say who made them
+BODY = re.compile(r"dexcom|^dxcm|medtronic|freestyle ?libre|omnipod|insulet|omron|^bp[-_ ]?\d|resmed|airsense|hearing aid|oticon|phonak|resound|starkey|widex|glucose|insulin|\bcgm\b|pacemaker|\bcpap\b", re.I)
+
 # Police equipment can give away where an officer is, so it's only ever shown as "Personal device".
 POLICE = re.compile(r"\baxon\b|\btaser\b|motorola solutions|watchguard video|digital ally|wolfcom|reveal media|body ?-?(worn|cam)", re.I)
 HIDDEN = ("health", "police")            # kinds of other people's devices that are never described
@@ -164,6 +213,8 @@ def guess(name, d):
     maker = next((real_maker(k) for k in man if real_maker(k)), "") or next((LOOKUP["services"][c] for c in codes(d) if c in LOOKUP["services"]), "")
     if any(POLICE.search(t) for t in [name or "", *(real_maker(k) for k in man), *(LOOKUP["services"].get(c, "") for c in codes(d))]):
         return "police", "Police equipment", maker
+    if name and BODY.search(name):
+        return "health", "Health device", maker
     known = nest(d)
     if known:
         return *known, "Google"
@@ -209,7 +260,7 @@ def classify(name, d):
 # maker as people know it, its logo file name, and how to spot it in a name or an official maker name
 BRANDS = [(b, l, re.compile(p, re.I)) for b, l, p in (
     ("Apple", "apple", r"^apple|iphone|ipad|macbook|airpod|\bimac\b|apple watch"), ("Samsung", "samsung", r"samsung|galaxy|\bhw-"), ("Google", "google", r"^google|pixel|chromecast|\bnest\b"), ("LG", "lg", r"\[lg\]|^lg\b|webos"),
-    ("Govee", "govee", r"govee|^gvh|ihoment"), ("Schlage", "schlage", r"schlage|allegion"), ("Yale", "yale", r"\byale\b"), ("Kwikset", "kwikset", r"kwikset"), ("August", "august", r"\baugust\b"),
+    ("Govee", "govee", r"govee|^gvh|ihoment"), ("iHome", "ihome", r"\bihome\b"), ("Schlage", "schlage", r"schlage|allegion"), ("Yale", "yale", r"\byale\b"), ("Kwikset", "kwikset", r"kwikset"), ("August", "august", r"\baugust\b"),
     ("Chamberlain", "chamberlain", r"myq|chamberlain|liftmaster"), ("NVIDIA", "nvidia", r"nvidia|\bshield\b"), ("Bose", "bose", r"\bbose\b"), ("Sonos", "sonos", r"sonos"), ("JBL", "jbl", r"\bjbl\b"), ("Beats", "beats", r"\bbeats\b"),
     ("Sony", "sony", r"\bsony\b|bravia|w[hf]-1000"), ("Roku", "roku", r"\broku\b"), ("Garmin", "garmin", r"garmin|forerunner|fenix"), ("Fitbit", "fitbit", r"fitbit|versa"), ("Tesla", "tesla", r"^tesla|^S[0-9a-f]{16}C$"),
     ("Tile", "tile", r"^tile\b"), ("Ring", "ring", r"^ring\b"), ("Wyze", "wyze", r"wyze"), ("Philips Hue", "philipshue", r"\bhue\b|signify"), ("LIFX", "lifx", r"lifx"), ("LaMetric", "lametric", r"^LM\d{3,}$|lametric"),
@@ -222,7 +273,7 @@ BRANDS = [(b, l, re.compile(p, re.I)) for b, l, p in (
 # Model numbers people would recognize, by maker. Only text that matches one of these is ever treated as a model,
 # so serial numbers and personal names never are.
 MODELS = [(b, re.compile(p, re.I)) for b, p in (
-    ("LG", r"\b(?:OLED\d\d[A-Z0-9]{2,8}|\d\d(?:U|N|Q|S|L)[A-Z0-9]{4,9})\b"), ("Samsung", r"\b(?:QN|UN|KQ|QE|UE)\d\d[A-Z0-9]{3,10}\b|\bHW-[A-Z]{1,3}\d{2,4}[A-Z]{0,2}\b"),
+    ("LG", r"\b(?:(?:OLED|QNED|NANO)\d\d[A-Z0-9]{2,8}|\d\d(?:U|N|Q|S|L)[A-Z0-9]{4,9})\b"), ("Samsung", r"\b(?:QN|UN|KQ|QE|UE)\d\d[A-Z0-9]{3,10}\b|\bHW-[A-Z]{1,3}\d{2,4}[A-Z]{0,2}\b"),
     ("Sony", r"\b(?:WH|WF|WI|SRS|HT|KD|XR|K)-[A-Z0-9]{3,10}\b"), ("Govee", r"(?:(?<=_)|(?<=GV))H[0-9A-F]{4}(?=_|$)"), ("Levoit", r"\b(?:LUH|LAP|LEH|LV|LPF)-[A-Z0-9]{3,8}\b"), ("Etekcity", r"\b(?:ESW|EFS|ESF)-?[A-Z0-9]{3,8}\b"),
     ("Epson", r"\b(?:ET|XP|WF|EP|SC|DS)-[A-Z]?\d{3,5}\b"), ("Brother", r"\b(?:HL|MFC|DCP|QL|PT)-[A-Z]?\d{3,5}[A-Z]{0,3}\b"), ("Canon", r"\b(?:TS|TR|MG|MX|G|LBP|MF)\d{3,5}\b"),
     ("HP", r"\b(?:OfficeJet|LaserJet|DeskJet|ENVY|Smart Tank)(?: Pro)?(?: MFP)? [A-Z]?\d{3,5}\b"), ("JBL", r"\b(?:Flip|Charge|Clip|Go|Xtreme|Pulse|Boombox|PartyBox|Tune|Live) ?\d{1,3}\w{0,3}\b"),
