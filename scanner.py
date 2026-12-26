@@ -14,7 +14,7 @@ Options: --bands 315,433,915   which bands to visit (315, 345, 433, 915). Fewer 
          --no-radio    --no-bluetooth    --no-browser    --help
 """
 import argparse, collections, csv, hashlib, html, io, json, logging, logging.handlers, os, pty, re, shutil, signal, sqlite3, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request, webbrowser
-import classify
+import casefile, classify
 try:
     from PIL import Image, ImageChops
 except ImportError:                      # only needed to judge how clean a photo's background is
@@ -54,7 +54,7 @@ except (OSError, ValueError):
 
 KEEPS = (5, 15, 30, 60, 1440, 10080)      # minutes. The last two are 1 day and 1 week
 # personal names on screen? minutes on screen? automatic downloads (off until you agree)? already warned?
-prefs = {"names": False, "keep": 60, "logos": False, "images": False, "warned_logos": False, "warned_images": False, "warned_own": False, "log": "warnings"}
+prefs = {"names": False, "keep": 60, "logos": False, "images": False, "pages": False, "warned_pages": False, "warned_logos": False, "warned_images": False, "warned_own": False, "log": "warnings"}
 try:
     with open(os.path.join(HERE, "settings.json")) as f:
         p_ = json.load(f)
@@ -149,7 +149,7 @@ COMMONS = "https://commons.wikimedia.org/w/api.php?"
 AGENT = "SamsSDRScanner/1.0 (https://github.com/sambrothers/sams-sdr-scanner) python-urllib"
 PRODUCTS = os.path.join(HERE, "products")
 # product lines that are certain from what the device announces, even without a model number
-LINES = [(r"nest protect", "Nest Protect"), (r"nest thermostat", "Nest Thermostat"), (r"nest cam", "Nest Cam"), (r"nvidia shield", "NVIDIA Shield TV"), (r"apple watch", "Apple Watch"), (r"litter", "Litter-Robot"), (r"tile tracker", "Tile tracker"), (r"lametric", "LaMetric Time")]
+LINES = [(r"nest protect", "Nest Protect"), (r"nest thermostat", "Nest Thermostat"), (r"nest cam", "Nest Cam"), (r"nvidia shield", "NVIDIA Shield TV"), (r"apple watch", "Apple Watch"), (r"litter", "Litter-Robot"), (r"tile tracker", "Tile tracker"), (r"lametric", "LaMetric Time"), (r"soundlink flex", "Bose SoundLink Flex")]
 products = {}                            # key -> {"file", "title", "by", "license", "page"} or {"none": time}
 wake = threading.Event()
 image_job = {"error": "", "left": 0, "epoch": 0}
@@ -350,18 +350,128 @@ SITES = {classify.slug(k): v for k, v in {
     "Toyota": "www.toyota.com", "Tuya": "www.tuya.com", "Volvo": "www.volvocars.com", "WHOOP": "www.whoop.com", "Whisker": "www.litter-robot.com", "Wyze": "www.wyze.com", "Yale": "shopyalehome.com", "ecobee": "www.ecobee.com", "iRobot": "www.irobot.com"}.items()}
 
 
-def links(maker, find, k):
-    """Where the maker's and the product's names lead: [address, True if it's the real page and False if it's a search]. Nothing is contacted until you click."""
-    search = lambda q: ["https://duckduckgo.com/?" + urllib.parse.urlencode({"q": q}), False]
-    host = SITES.get(classify.slug(maker)) if maker else None
-    to = {}
+# Product pages worth going straight to
+DIRECT = [(re.compile(p, re.I), u) for p, u in (
+    (r"tesla.*model ?3", "https://www.tesla.com/model3"), (r"tesla.*model ?y", "https://www.tesla.com/modely"), (r"tesla.*model ?s\b", "https://www.tesla.com/models"), (r"tesla.*model ?x", "https://www.tesla.com/modelx"),
+    (r"cybertruck", "https://www.tesla.com/cybertruck"), (r"nest protect", "https://store.google.com/product/nest_protect_2nd_gen"), (r"apple watch", "https://www.apple.com/watch/"), (r"iphone", "https://www.apple.com/iphone/"),
+    (r"ipad", "https://www.apple.com/ipad/"), (r"airpods", "https://www.apple.com/airpods/"), (r"apple tv", "https://www.apple.com/apple-tv-4k/"), (r"airtag", "https://www.apple.com/airtag/"),
+    (r"bose soundlink flex$", "https://www.bose.com/p/speakers/bose-soundlink-flex-bluetooth-speaker/SLFLX-SPEAKERWIRELESS.html"))]
+ALSO_CALLED = {"LUH-M101S": "OasisMist 1000S"}       # model numbers the maker's own site doesn't use
+
+
+found = {}                               # ("page" or "site", key) -> {"url", "source": "you", "found" or "none", "at"}. Kept in the database
+wanted = {}                              # what still has to be looked up: same keys -> (name, what to search for, the maker's domain, when last heard)
+
+
+def bare(host):
+    return host.lower().removeprefix("www.")
+
+
+def product(maker, find, said):
+    """The product, taken from the name you gave your own device when it doesn't say so itself."""
+    said = re.sub(r"^.{1,40}?['’]s\b\s*", "", said)      # never a person's name
+    if said and not find:
+        b = classify.brand(said, "", "")[0]
+        if b and (re.search(r"\d", said) or any(p.search(said) for p, _ in DIRECT)):
+            return maker or b, said if b.lower() in said.lower() or b != maker else f"{b} {said}"
+        if maker and any(p.search(f"{maker} {said}") for p, _ in DIRECT):
+            return maker, f"{maker} {said}"
+    return maker, find
+
+
+def page_key(find, said):
+    """Links are saved by product, so they work for every one of them. An unidentified device of yours goes by the name you gave it."""
+    return classify.slug(find) if find else "my-" + classify.slug(said) if said else ""
+
+
+def links(maker, find, k, said="", ask=True):
+    """Where the maker's and the product's names lead: [address, True if it goes to the page and False if it's a search].
+    What isn't known yet is noted in wanted, for page_loop. said is the name you gave a device of yours."""
+    search = lambda q, go=False: ["https://duckduckgo.com/?" + urllib.parse.urlencode({"q": ("\\" if go else "") + q}), go]      # the backslash opens the first result
+    maker, find = product(maker, find, said)
+    m, to, now = classify.slug(maker) if maker else "", {}, time.time()
+    site = found.get(("site", m), {})
+    host = SITES.get(m) or urllib.parse.urlsplit(site.get("url", "")).netloc
     if maker:
         to["site"] = [f"https://{host}/", True] if host else search(maker + " official website")
-    if find:
+        if not host and ask and stale(site):
+            wanted["site", m] = (maker, maker + " official website", "", now)
+    key = page_key(find, said)
+    have = found.get(("page", key), {})
+    if have.get("url"):
+        to["page"] = [have["url"], True]
+    elif find:
         p = products.get(k, {})
-        page = PAGES.get(find) or ("" if p.get("like") else p.get("url"))
-        to["page"] = [page, True] if page else search(f"{find} site:{host.removeprefix('www.')}" if host else find)
+        page = PAGES.get(find) or next((u for pat, u in DIRECT if pat.search(find)), "") or ("" if p.get("like") else p.get("url"))
+        name = find
+        for a, b in ALSO_CALLED.items():
+            name = name.replace(a, b)
+        q = f"{name} site:{bare(host)}" if host else name
+        to["page"] = [page, True] if page else search(q, bool(host) and have.get("source") != "none")
+        if not page and host and ask and stale(have):
+            wanted["page", key] = (find, q, bare(host), now)
     return to
+
+
+def stale(have):
+    """Look things up once. Only something that wasn't found gets another try, a week later."""
+    return not have or have["source"] == "none" and time.time() - have["at"] > KEEP_MISS
+
+
+def keep_link(kind, key, name, url, source):
+    found[kind, key] = {"name": name, "url": url, "source": source, "at": time.time()}
+    log("INSERT OR REPLACE INTO links VALUES(?,?,?,?,?,?)", (kind, key, name, url, source, time.time()))
+
+
+def load_links():
+    for kind, key, name, url, source, at in rows("SELECT * FROM links"):
+        found[kind, key] = {"name": name, "url": url, "source": source, "at": at}
+    old = mine.pop("web", None)                  # links from before they were kept in the database
+    for k, u in (old or {}).items():
+        if k in mine["bt"]:
+            keep_link("page", page_key(product("", "", mine["bt"][k])[1], mine["bt"][k]), mine["bt"][k], u, "you")
+
+
+def look_up(kind, name, q, host):
+    """The first result from DuckDuckGo's lookup service, if it's on the maker's own site. Otherwise nothing."""
+    d = json.loads(web("https://api.duckduckgo.com/?" + urllib.parse.urlencode({"q": "\\" + q, "format": "json", "no_redirect": 1, "no_html": 1, "t": "sams-sdr-scanner"}), 500_000))
+    u = str(d.get("Redirect") or "")
+    a = urllib.parse.urlsplit(u)
+    at = bare(a.netloc)
+    if not re.fullmatch(LINK, u, re.I) or len(u) > 500:
+        return ""
+    if kind == "site":                           # the maker's name has to be in the address, so not a shop or an encyclopedia
+        word = re.sub(r"[^a-z0-9]", "", name.lower())
+        return f"https://{a.netloc}/" if len(word) > 1 and at.split(".")[-2].replace("-", "") in (word, word + "home", word + "usa", word + "us", word + "tech", word + "smart", "get" + word, "shop" + word) else ""
+    return u if (at == host or at.endswith("." + host)) and len(a.path) > 1 else ""
+
+
+LINK = r"https?://[\w.-]+\.[a-z]{2,}(:\d+)?(/[^\s\"'<>]*)?"
+
+
+def page_loop():
+    """Finds each new product's page once, one at a time, and only while the switch is on."""
+    wait = 0
+    while not stopping:
+        time.sleep(3)
+        with lock:
+            now = time.time()
+            for w in [w for w, v in wanted.items() if now - v[3] > 600 or not stale(found.get(w, {}))]:
+                del wanted[w]
+            if not prefs["pages"] or not wanted or now < wait:
+                continue
+            (kind, key), (name, q, host, _) = min(wanted.items(), key=lambda t: t[0][0] != "site")      # makers first: products are searched on their sites
+            epoch = image_job["epoch"]
+        try:
+            u = look_up(kind, name, q, host)
+        except Exception as e:                   # one bad answer must never stop the rest
+            wait = time.time() + 900
+            tell("warning", f"Looking up the page for {name} failed, trying again in 15 minutes: {type(e).__name__} {e}")
+            continue
+        with lock:
+            if image_job["epoch"] == epoch and prefs["pages"]:       # not if everything was erased meanwhile
+                keep_link(kind, key, name, u, "found" if u else "none")
+                LOG.info(f"Page for {name}: {u or 'not found'}")
 
 
 # What to show when a device doesn't say which model it is: a similar one, always marked as similar
@@ -551,13 +661,13 @@ def photo_path(kind, key):
     return os.path.join(PHOTOS, hashlib.sha256(f"{kind}:{key}".encode()).hexdigest()[:20])
 
 
-def look(name, label, maker, group):
+def look(name, label, maker, group, said=""):
     b, l = classify.brand(name, label, maker)
     m = classify.model(name, b)
     e = exact(group, label, b, m)
     k = classify.slug(e or f"{b} {label}") if group not in ("health", "police", "personal") and label != "Unknown Bluetooth" else ""
     p = products.get(k, {})
-    return {**(links(b, e, k) if group not in ("police", "personal") else {}), "brand": b, "lk": l, "pk": k, "model": m, "exact": bool(e), "logo": l if l in logo_names else "", "like": bool(p.get("like")), "find": e or (label if not b or b.lower() in label.lower() else f"{b} {label}"), "img": k if "mine" in p or p.get("neat") and prefs["images"] else ""}
+    return {**(links(b, e, k, said, group != "health") if group not in ("police", "personal") else {}), "brand": b, "lk": l, "pk": k, "model": m, "exact": bool(e), "logo": l if l in logo_names else "", "like": bool(p.get("like")), "find": e or (label if not b or b.lower() in label.lower() else f"{b} {label}"), "img": k if "mine" in p or p.get("neat") and prefs["images"] else ""}
 
 
 def meter(r):
@@ -607,6 +717,7 @@ def details():
                 x["rot"] = (d.get("AddressType") or {}).get("data") == "random" and int(d["Address"]["data"][:2], 16) >> 6 == 1
                 if d["Address"]["data"] in mine["bt"]:
                     x["facts"] = facts(d, x)
+                    x["raw"] = {k: d[k]["data"] for k in ("Name", "Alias", "AddressType", "Class", "Appearance", "Icon", "Paired", "TxPower", "UUIDs", "ManufacturerData", "ServiceData") if k in d}
 
 
 def detail_loop():
@@ -642,6 +753,7 @@ def db(temp=False, create=False):
     c.execute("CREATE TABLE IF NOT EXISTS my_signal(minute INTEGER, name TEXT, dbm INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS life_list(kind TEXT, label TEXT, first_day TEXT, most INTEGER, PRIMARY KEY(kind, label))")
     c.execute("CREATE TABLE IF NOT EXISTS day_kinds(day TEXT, kind TEXT, label TEXT, maker TEXT, model TEXT, most INTEGER, PRIMARY KEY(day, kind, label, maker, model))")
+    c.execute("CREATE TABLE IF NOT EXISTS links(kind TEXT, key TEXT, name TEXT, url TEXT, source TEXT, at REAL, PRIMARY KEY(kind, key))")
     c.execute("CREATE TABLE IF NOT EXISTS types(minute INTEGER, kind TEXT, n INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS counts(minute INTEGER, bluetooth INTEGER, tire_signals INTEGER)")
     return c
@@ -654,6 +766,20 @@ def log(sql, row, temp=False):
             c.execute(sql, row)
     finally:
         c.close()
+
+
+work = {"case": None}                     # the open case, if there is one
+
+
+def on_case(what, *args):
+    """Passes something to the open case. A full disk or a damaged file is reported, and never stops the scanner."""
+    c = work["case"]
+    if c:
+        try:
+            return getattr(c, what)(*args)
+        except (OSError, sqlite3.Error, ValueError) as e:
+            work["error"] = f"{type(e).__name__}: {e}"
+            tell("error", f"The case couldn't be saved: {work['error']}")
 
 
 def check_session():
@@ -836,6 +962,7 @@ def on_radio(r):
         last_tire.append((now, key, p))
         if key not in mine["tire"] and twin:
             return
+        on_case("see", "tire", key, "reading", now, r.get("rssi"), r)
         old = tires.get(key)
         if not old or now - old["seen"] > 5:
             count["tires"] += 1
@@ -910,6 +1037,7 @@ def on_blue(line):
         if mac in mine["bt"] and not d["here"]:
             d["here"] = True
             record("INSERT INTO my_bluetooth VALUES(?,?,?,?)", (now, mine["bt"][mac], "arrived", d["dbm"]))
+        on_case("presence", mac, True, now, d["dbm"])
 
 
 def blue_loop():
@@ -958,6 +1086,11 @@ def watch():
         state = x["error"] or ("on" if x["on"] else "")
         if state and said.get(name) != state:
             said[name] = state
+            with lock:
+                if state == "on":
+                    on_case("note", "Equipment ready", f"{name}: listening")
+                elif "switched off for this run" not in state:
+                    on_case("note", "Equipment problem", f"{name}: {state}")
             if state == "on":
                 LOG.info(f"{name}: listening")
             elif "switched off for this run" not in state:
@@ -972,6 +1105,7 @@ def tidy():
             check_session()
             for mac, d in list(bt.items()):
                 if now - d["seen"] > NEAR:
+                    on_case("presence", mac, False, now, d["dbm"])
                     if mac in mine["bt"]:
                         if d["here"]:
                             d["here"] = False
@@ -999,6 +1133,7 @@ def tidy():
                     if d and now - d["seen"] <= NEAR:
                         d.setdefault("hist", collections.deque(maxlen=60)).append((m, d["dbm"]))
                         record("INSERT INTO my_signal VALUES(?,?,?)", (m, name, d["dbm"]))
+                on_case("minute", now, kinds, {k: d["dbm"] for k, d in bt.items() if now - d["seen"] <= NEAR}, {k: d["raw"] for k, d in bt.items() if "raw" in d})
                 minutes.append([m, n, 0, kinds])
             else:
                 minutes[-1][1] = max(minutes[-1][1], n)
@@ -1045,7 +1180,7 @@ def earlier(now, shown):
     out = [dict(zip(("group", "label", "maker", "model", "day", "most"), r)) for r in found if r[:4] not in live]
     for x in out:
         e = exact(x["group"], x["label"], x["maker"], x["model"])
-        x.update(links(x["maker"], e, classify.slug(e)))
+        x.update(links(x["maker"], e, classify.slug(e), ask=x["group"] != "health"))
     return out
 
 
@@ -1100,7 +1235,7 @@ def erase(everything_too):
     try:
         c.execute("PRAGMA secure_delete=ON")       # overwrite the old data, don't just forget where it was
         with c:
-            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_bluetooth", "life_list", "day_kinds"):
+            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_bluetooth", "life_list", "day_kinds", *(("links",) if everything_too else ())):
                 c.execute(f"DELETE FROM {t}")
         c.execute("VACUUM")
     finally:
@@ -1111,6 +1246,8 @@ def erase(everything_too):
     if not everything_too:
         return
     mine.update(tire={}, bt={})
+    found.clear()
+    wanted.clear()
     learn.update(tire=0, bt=0)
     prefs.update({k: FRESH.get(k, False) for k in prefs})
     log_setup()
@@ -1143,7 +1280,7 @@ def everything(now, hold=None):
                 out.append({"group": "personal", "label": "Personal device", "name": "", "dbm": d["dbm"], "seen": d["seen"], "mine": False, "maker": "", "rot": False, "n": d.get("n", 0)})
                 continue
             out.append({"group": d["group"], "label": d["label"], "sig": d["sig"], "name": mine["bt"].get(k) or (d["name"] if prefs["names"] and hold else classify.polite(d["name"])), "dbm": d["dbm"], "seen": d["seen"], "mine": k in mine["bt"], "tk": ticket("bt", k),
-                        "maker": d.get("maker", ""), "clue": d.get("clue", ""), "rot": bool(d.get("rot")), "n": d.get("n", 0), **look(d["name"], d["label"], d.get("maker", ""), d["group"])})
+                        "maker": d.get("maker", ""), "clue": d.get("clue", ""), "rot": bool(d.get("rot")), "n": d.get("n", 0), **look(d["name"], d["label"], d.get("maker", ""), d["group"], mine["bt"].get(k, ""))})
     for k, t in tires.items():
         if now - t["seen"] <= (hold or 300):
             out.append({"group": "tire", "label": "Tire sensor", "name": mine["tire"].get(k, ""), "psi": t["psi"], "seen": t["seen"], "mine": k in mine["tire"], "tk": ticket("tire", k),
@@ -1194,19 +1331,27 @@ def resort():
         c.close()
 
 
+def case_view():
+    c = work["case"]
+    if not c:
+        return None
+    return {"id": c.id, "number": c.info["number"], "title": c.info["title"], "examiner": c.info["examiner"], "opened": c.info["opened"], "n": c.counted, "error": work.get("error", ""),
+            "scope": [{"kind": k, "key": d, "name": n} for (k, d), n in c.scope.items()], "log": c.seq}
+
+
 def snapshot():
     now = time.time()
     with lock:
         check_session()
         near = {k: d for k, d in bt.items() if now - d["seen"] <= NEAR}
-        out = {"build": int(os.path.getmtime(os.path.join(HERE, "scanner.html"))), "cats": classify.titles(), "map": os.path.exists(os.path.join(HERE, "..", "security-map", "security.py")), "rec": dict(rec), "hits": collections.Counter(b for t, b in hits if now - t < 3600), "now": now, "up": now - start, "radio": radio, "blue": {k: blue[k] for k in ("on", "error")}, "count": count,
+        out = {"build": int(os.path.getmtime(os.path.join(HERE, "scanner.html"))), "cats": classify.titles(), "rec": dict(rec), "case": case_view(), "hits": collections.Counter(b for t, b in hits if now - t < 3600), "now": now, "up": now - start, "radio": radio, "blue": {k: blue[k] for k in ("on", "error")}, "count": count,
                "minutes": list(minutes), "learn": {k: max(0, v - now) for k, v in learn.items()},
                "life": life, "prefs": prefs, "all": everything(now, live_keep()), "bands": bands_on,
                "others": sum(k not in mine["bt"] for k in near),
                "tires": [{"key": k, "name": n, **tires.get(k, {})} for k, n in mine["tire"].items()],
-               "pics": {"logos": len(logo_names), "judge": bool(Image), "found": sum("neat" in v or "mine" in v for k, v in products.items() if not k.startswith("logo:")), "stamp": pics_changed(), "resting": max(0, resting["until"] - now), **image_job}, "log": {"level": prefs["log"], "errors": trouble_count["error"], "warnings": trouble_count["warning"]}, "credits": {k: v for k, v in products.items() if "title" in v},
+               "pics": {"logos": len(logo_names), "judge": bool(Image), "found": sum("neat" in v or "mine" in v for k, v in products.items() if not k.startswith("logo:")), "stamp": pics_changed(), "resting": max(0, resting["until"] - now), **image_job}, "log": {"level": prefs["log"], "errors": trouble_count["error"], "warnings": trouble_count["warning"]}, "pages": {"found": sum(bool(v["url"]) for v in found.values()), "left": len(wanted) if prefs["pages"] else 0}, "credits": {k: v for k, v in products.items() if "title" in v},
                "bt": [{"key": k, "name": n, "group": bt.get(k, {}).get("group") or "unknown", "photo": os.path.basename(photo_path("bt", k)) if os.path.exists(photo_path("bt", k)) else "",
-                       **look(bt.get(k, {}).get("name") or n, bt.get(k, {}).get("label", ""), bt.get(k, {}).get("maker", ""), bt.get(k, {}).get("group") or "unknown"), "dbm": bt.get(k, {}).get("dbm"), "seen": bt.get(k, {}).get("seen", 0),
+                       **look(bt.get(k, {}).get("name") or n, bt.get(k, {}).get("label", ""), bt.get(k, {}).get("maker", ""), bt.get(k, {}).get("group") or "unknown", n), "dbm": bt.get(k, {}).get("dbm"), "seen": bt.get(k, {}).get("seen", 0),
                        "here": k in near, "maker": bt.get(k, {}).get("maker", ""), "label": bt.get(k, {}).get("label", ""), "rot": bool(bt.get(k, {}).get("rot")),
                        "n": bt.get(k, {}).get("n", 0), "facts": bt.get(k, {}).get("facts", []), "hist": [[int(now // 60) - a, b] for a, b in bt.get(k, {}).get("hist", ())]} for k, n in mine["bt"].items()]}
         out["earlier"] = earlier(now, out["all"])
@@ -1266,6 +1411,20 @@ class Web(BaseHTTPRequestHandler):
                     with open(SESSION, "rb") as f:
                         b = f.read()
             self.reply(b, "application/vnd.sqlite3") if b else self.send_error(404)
+        elif self.path == "/cases":
+            self.reply(json.dumps(casefile.sealed()).encode())
+        elif re.fullmatch(r"/case/[a-z0-9-]{1,80}/(verify|report|zip)", self.path):
+            _, _, i, what = self.path.split("/")
+            try:
+                if what == "verify":
+                    self.reply(json.dumps(casefile.verify(i)).encode())
+                elif what == "zip":
+                    self.reply(casefile.pack(i), "application/zip")
+                else:
+                    with open(os.path.join(casefile.folder(i), "report.html"), "rb") as f:
+                        self.reply(f.read(), "text/html; charset=utf-8")
+            except (KeyError, OSError):
+                self.send_error(404)
         elif self.path == "/log":
             self.reply(json.dumps(log_lines()).encode())
         elif self.path == "/log.txt":
@@ -1320,11 +1479,11 @@ class Web(BaseHTTPRequestHandler):
                 set_picture(m[1], m[2], b)
             return self.reply(b"{}")
         try:
-            q = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)))
+            q = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 32768)))
             kind, do = q["kind"], q.get("do")
             if kind == "prefs":
                 with lock:
-                    for k in ("names", "logos", "images"):
+                    for k in ("names", "logos", "images", "pages"):
                         if k in q:
                             if q[k] is True and k != "names" and not (prefs["warned_" + k] or q.get("agreed") is True):
                                 raise ValueError          # the warning has to be accepted first
@@ -1370,6 +1529,31 @@ class Web(BaseHTTPRequestHandler):
                                 log(f"DELETE FROM {t} WHERE ts BETWEEN ? AND ?", (a, b))
                             log("DELETE FROM recordings WHERE id=?", (int(q["id"]),))
                 return self.reply(b"{}")
+            if kind == "case":
+                with lock:
+                    c = work["case"]
+                    if do == "open" and not c:
+                        pick = {(str(k), str(d)): mine[k][d] for k, d in q["scope"] if k in ("bt", "tire") and d in mine[k]}      # only devices marked as yours
+                        work["case"] = casefile.create(q, pick, bands_on)
+                        work["error"] = ""
+                        for name, x in (("Radio", radio), ("Bluetooth", blue)):
+                            on_case("note", "Equipment problem" if x["error"] else "Equipment ready" if x["on"] else "Equipment starting", f"{name}: {x['error'] or ('listening' if x['on'] else 'not listening yet')}")
+                        for k, d in bt.items():
+                            if time.time() - d["seen"] <= NEAR:
+                                on_case("start", k, d["dbm"], d.get("raw"))
+                        LOG.info("Case opened")
+                    elif c and do == "note" and str(q["text"]).strip():
+                        c.note("Examiner's note", str(q["text"]).strip())
+                    elif c and do == "scope" and q["what"] in ("bt", "tire") and (q["key"] in mine[q["what"]] or not q.get("on")):
+                        c.set_scope(q["what"], q["key"], mine[q["what"]].get(q["key"], ""), q.get("on") is True)
+                    elif c and do == "seal":
+                        out = c.seal()
+                        work["case"] = None
+                        LOG.info("Case sealed")
+                        return self.reply(json.dumps({"print": out, "id": c.id}).encode())
+                    else:
+                        raise ValueError
+                return self.reply(b"{}")
             if kind == "erase":
                 if q.get("what") not in ("logs", "all", "applog"):
                     raise ValueError
@@ -1377,6 +1561,8 @@ class Web(BaseHTTPRequestHandler):
                     log_clear()
                     return self.reply(b"{}")
                 with lock:
+                    if work["case"]:
+                        raise ValueError                      # seal the case first, so nothing goes missing from it
                     erase(q["what"] == "all")
                 return self.reply(b"{}")
             assert kind in ("tire", "bt")
@@ -1390,12 +1576,29 @@ class Web(BaseHTTPRequestHandler):
                     learn[kind] = time.time() + LEARN if q.get("on") else 0
                 elif do == "claim" and (q["key"] in (tires if kind == "tire" else bt) or q["key"] in mine[kind]):
                     name = first = str(q["name"]).strip()[:40] or "Unnamed"
-                    taken, n = {v for k in mine for x, v in mine[k].items() if x != q["key"]}, 2
+                    taken, n = {v for k in ("tire", "bt") for x, v in mine[k].items() if x != q["key"]}, 2
                     while name in taken:             # history is kept by name, so every name has to be different
                         name, n = f"{first} {n}", n + 1
+                    was = found.get(("page", page_key("", mine[kind].get(q["key"], ""))))
+                    if was:                          # renamed: its link comes along
+                        keep_link("page", page_key("", name), name, was["url"], was["source"])
                     mine[kind][q["key"]] = name
                     save()
+                elif do == "link" and kind == "bt" and q["key"] in mine["bt"]:       # the product page you chose for your own device
+                    u = str(q["url"]).strip()
+                    if u and not re.fullmatch(LINK, u, re.I) or len(u) > 500:
+                        raise ValueError
+                    d, n = bt.get(q["key"], {}), mine["bt"][q["key"]]
+                    x = look(d.get("name", ""), d.get("label", ""), d.get("maker", ""), d.get("group") or "unknown")
+                    find = product(x["brand"], x["find"] if x["exact"] else "", n)[1]
+                    key = page_key(find, n)
+                    if u:
+                        keep_link("page", key, find or n, u, "you")
+                    else:
+                        found.pop(("page", key), None)
+                        log("DELETE FROM links WHERE kind='page' AND key=?", (key,))
                 elif do == "forget":
+                    on_case("set_scope", kind, q["key"], "", False)
                     mine[kind].pop(q["key"], None)
                     for x in (bt.get(q["key"], {}),) if kind == "bt" else ():
                         x.pop("facts", None), x.pop("hist", None)
@@ -1404,6 +1607,9 @@ class Web(BaseHTTPRequestHandler):
                     return self.send_error(400)
         except (ValueError, KeyError, TypeError, AssertionError, StopIteration):
             return self.send_error(400)
+        except (OSError, sqlite3.Error) as e:
+            tell("error", f"Couldn't save that: {type(e).__name__}: {e}")
+            return self.send_error(500)
         self.reply(b"{}")
 
     def log_message(self, *a):
@@ -1473,6 +1679,11 @@ def main():
     life_list()
     find_logos()
     load_products()
+    load_links()
+    try:
+        work["case"] = casefile.resume()
+    except (OSError, ValueError, KeyError, IndexError, sqlite3.Error) as e:
+        tell("error", f"The open case couldn't be continued: {type(e).__name__}: {e}")
     resort()
     if not rows("SELECT 1 FROM recordings"):      # history from before recordings existed
         old = rows("SELECT MIN(minute), MAX(minute) FROM counts")[0]
@@ -1490,6 +1701,7 @@ def main():
         threading.Thread(target=detail_loop, daemon=True).start()
     threading.Thread(target=tidy, daemon=True).start()
     threading.Thread(target=image_loop, daemon=True).start()
+    threading.Thread(target=page_loop, daemon=True).start()
     LOG.info(f"Started on port {port}, listening on " + ", ".join(bands_on) + " MHz")
     if not Image:
         tell("warning", "python3-pil isn't installed, so photos from Wikimedia can't be checked and are skipped")
@@ -1509,6 +1721,9 @@ def main():
                 p.wait(4)
             except subprocess.TimeoutExpired:
                 p.kill()
+        with lock:
+            on_case("note", "Recording interrupted", "The scanner was stopped with the case open")
+            work["case"] = None
         print("\nStopped.")
 
 

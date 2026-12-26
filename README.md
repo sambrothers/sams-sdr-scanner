@@ -73,11 +73,23 @@ It prints its address and opens the page in your browser, normally at <http://lo
 
 The dongle listens to one band at a time, 20 seconds each. Fewer bands means fewer missed signals.
 
+## Cases
+
+Case mode is for security research and digital forensics practice, on devices you own or have written permission to test.
+
+- Each case needs a case number, an examiner, an authority and a list of devices in scope. Only those are recorded one by one. Everything else is only counted.
+- Each case has its own SQLite database, with UTC times and the data each device broadcast.
+- The audit log is hash-chained: every entry includes the hash of the one before it.
+- **Close and seal** writes a report and hashes every file with SHA-256. Keep the fingerprint it shows somewhere else. Without that, someone could change a case and reseal it unnoticed.
+- **Verify** checks a sealed case. You can also check one without the scanner: `python3 casefile.py CASE`
+
+It hasn't been validated for casework. Confirm important findings with a second, validated tool.
+
 ## Privacy
 
 **Always on, with no setting to change it:**
 
-- A temporary session keeps its data in its own SQLite file, `session.db`, and deletes that file when the session ends. If the scanner is off at that moment, it's deleted the next time you start it. Pictures you've turned on and copies you've downloaded stay. The file is overwritten first, but SD cards and SSDs can still hold traces.
+- A temporary session keeps its data in its own SQLite file, `session.db`, and deletes that file when the session ends. If the scanner is off at that moment, it's deleted the next time you start it. Pictures and links you've turned on and copies you've downloaded stay. The file is overwritten first, but SD cards and SSDs can still hold traces.
 - Other people's devices are never saved one by one. Recordings keep only totals, such as "12 phones." The 1 day and 1 week views list only the kinds and models heard on each day.
 - Other people's health devices and police equipment are shown only as "Personal device."
 - IDs of devices that aren't yours stay off the main list. While you're adding a device, you see the last few characters so you can pick the right one.
@@ -87,8 +99,9 @@ The dongle listens to one band at a time, 20 seconds each. Fewer bands means few
 
 - Full details and history are kept only for devices you tick as **Mine**. Collecting this about devices that don't belong to you may be illegal, so only tick what you own or have permission to test.
 - Logos and product photos are **off** until you turn them on. When on, the names of makers and products near you are sent to jsDelivr, Icecat, Wikimedia Commons and some makers' own sites. A list of Bluetooth companies is also downloaded from GitHub once a week.
-- Maker and product names are links. Nothing is sent until you click one. Then that website, or DuckDuckGo for the dotted ones, sees the name and your internet address.
-- **Erase data** clears the logs or everything.
+- **Find product pages automatically** is also off until you turn it on. Each new product or maker is looked up once with DuckDuckGo, and the page is saved in the database for next time.
+- Maker and product names are links. Nothing is sent until you click one. Then that website sees your internet address. DuckDuckGo, which finds many of the product pages, sees the product's name too.
+- **Erase data** clears the logs or everything, except cases. Those stay in the `cases` folder until you delete it.
 
 ## If something goes wrong
 

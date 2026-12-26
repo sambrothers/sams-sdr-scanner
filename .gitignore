@@ -5,6 +5,7 @@ my_categories.json
 makers.json
 scanner.db*
 session.db*
+cases/
 app.log*
 logos/
 photos/
