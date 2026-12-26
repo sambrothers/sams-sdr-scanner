@@ -65,6 +65,8 @@ It prints its address and opens the page in your browser, normally at <http://lo
 | Option | What it does |
 |---|---|
 | `--port 9000` | Use a port you choose |
+| `--wifi NAME`, `--no-wifi` | Choose the Wi-Fi adapter, or leave Wi-Fi out |
+| `--bluetooth NAME` | Choose the Bluetooth radio, such as `hci1` |
 | `--no-radio` | Bluetooth only, for when you have no dongle |
 | `--no-bluetooth` | Radio only |
 | `--bands 315,433` | Listen only on these bands. Choose from 315, 345, 433 and 915 |
@@ -72,6 +74,12 @@ It prints its address and opens the page in your browser, normally at <http://lo
 | `--help` | List these options |
 
 The dongle listens to one band at a time, 20 seconds each. Fewer bands means fewer missed signals.
+
+## Wi-Fi
+
+If the computer uses NetworkManager, the scanner also lists Wi-Fi networks with their security, bands and channels. A spare adapter is used if there is one, so your own connection is left alone.
+
+Tick **Mine** on your own network to see what to fix, such as WPS or old WPA. Those findings come only from what the network announces. The scanner never joins a network, tests passwords or disconnects anyone.
 
 ## Cases
 

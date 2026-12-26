@@ -3,7 +3,7 @@
 set -e
 echo "Installing (you may be asked for your password)..."
 sudo apt-get update
-sudo apt-get install -y python3 python3-pil bluez rtl-433
+sudo apt-get install -y python3 python3-pil bluez rtl-433 iw
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || { echo "This needs Python 3.10 or newer. You have $(python3 --version)."; exit 1; }
 echo
 if bluetoothctl list 2>/dev/null | grep -q Controller; then echo "Bluetooth: found"; else echo "Bluetooth: none found. Plug in an adapter, or start with --no-bluetooth"; fi

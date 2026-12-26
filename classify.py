@@ -12,7 +12,7 @@ with open(os.path.join(HERE, "lookup.json"), encoding="utf-8") as f:
     LOOKUP = json.load(f)
 
 # id: (title, color family)
-CATS = {"tire": ("Tire sensors", 2), "meter": ("Utility meters", 3), "weather": ("Weather and temperature sensors", 4), "remote": ("Remotes and sensors", 4), "radio": ("Other radio devices", 4),
+CATS = {"tire": ("Tire sensors", 2), "meter": ("Utility meters", 3), "weather": ("Weather and temperature sensors", 4), "remote": ("Remotes and sensors", 4), "radio": ("Other radio devices", 4), "wifi": ("Wi-Fi networks", 5),
         "lock": ("Locks", 5), "camera": ("Cameras and doorbells", 5), "alarm": ("Smoke and security alarms", 5), "garage": ("Garage doors and gates", 5),
         "light": ("Lights", 6), "climate": ("Heating, cooling and air", 6), "appliance": ("Appliances", 6), "nest": ("Google and Nest", 6), "smart": ("Other smart home", 6), "home": ("Home devices", 6),
         "tv": ("TVs and streaming", 7), "audio": ("Speakers and earbuds", 7), "phone": ("Phones and tablets", 1), "computer": ("Computers and accessories", 1), "office": ("Printers and office", 1),
@@ -20,7 +20,7 @@ CATS = {"tire": ("Tire sensors", 2), "meter": ("Utility meters", 3), "weather": 
 NAMES = [("smart", "Smart plug", r"_H50[89]\d(_|$)"), ("audio", "Bose SoundLink Flex", r"flex soundlink|soundlink flex"), ("tv", "NVIDIA Shield", r"\bshield\b"), ("audio", "Bose SoundLink", r"soundlink"), ("climate", "Humidifier", r"^LUH-|humidif"), ("watch", "WHOOP band", r"whoop"), ("office", "Voice recorder", r"notta"),
          ("lock", "Smart lock", r"schlage|kwikset|\byale\b|august|\block|ultraloq|nuki|tedee|igloo|sesame|wyze lock|\bassa\b|lockly"),
          ("garage", "Garage door opener", r"\bmyq|chamberlain|liftmaster|genie|ratgdo|garage"),
-         ("camera", "Camera or doorbell", r"\bcam\b|camera|gopro|arlo|blink|wyze ?cam|eufy|doorbell|\bring[ -]|insta360|\bdji\b"),
+         ("camera", "GR camera", r"^GR_[0-9A-F]{6}$"), ("camera", "Camera or doorbell", r"\bcam\b|camera|gopro|arlo|blink|wyze ?cam|eufy|doorbell|\bring[ -]|insta360|\bdji\b"),
          ("alarm", "Smoke or security alarm", r"smoke|first alert|kidde|simplisafe|\badt\b|alarm|protect"),
          ("tag", "Tracker tag", r"\btile\b|airtag|smarttag|chipolo|tracker|pebblebee"),
          ("vehicle", "Tesla", r"^S[0-9a-f]{16}C$"), ("vehicle", "Car", r"\b(ford|toyota|honda|bmw|audi|subaru|kia|hyundai|jeep|volvo|chevy|nissan|mazda|lexus|rivian|carplay|obd|vlink)\b"),
@@ -126,6 +126,10 @@ def clue(d):
     """What there is to go on when a device can't be identified. Nothing here is unique to one device."""
     man = [int(k) for k in (d.get("ManufacturerData") or {}).get("data") or {}]
     out = [f"service {c} ({LOOKUP['services'][c]})" if c in LOOKUP["services"] else f"service {c}" for c in codes(d) if c != "private"][:3]
+    kind = nest_kind(d)
+    if kind and not nest(d):
+        b = next(iter(kind.values()))["data"]
+        out = [f"Nest product number {b[6] | b[7] << 8}"]
     out += ["a private service"] * ("private" in codes(d)) + [f"maker code {k} isn't registered" for k in man if not real_maker(k)][:1]
     return ", ".join(out)
 
@@ -142,6 +146,22 @@ def nest(d):
         # length, type 1, version (2 bytes), vendor 0x235A, model. The rest is its serial-like ID: see nest_id.
         if u.lower().startswith("0000feaf-") and len(b) >= 8 and b[1] == 1 and b[4:6] == [0x5A, 0x23]:
             return NEST.get(b[6] | b[7] << 8)
+
+
+def nest_kind(d):
+    """The part of a Nest broadcast that says which product it is, without its ID. For remembering between broadcasts."""
+    for u, v in ((d.get("ServiceData") or {}).get("data") or {}).items():
+        b = (v or {}).get("data") or []
+        if u.lower().startswith("0000feaf-") and len(b) >= 8 and b[1] == 1 and b[4:6] == [0x5A, 0x23]:
+            return {u: {"data": b[:8]}}
+
+
+UNIT = re.compile(r"MyQ-[0-9A-Z]{3,}|[A-Z0-9]{5}")
+
+
+def unit(name, maker):
+    """A name that belongs to one device rather than a model, such as N704B or MyQ-113. Empty for anything else."""
+    return name if name and UNIT.fullmatch(name) and (name.startswith("MyQ-") or maker in ("Google", "Nest Labs", "Nest Labs Inc.")) else ""
 
 
 def nest_id(d):

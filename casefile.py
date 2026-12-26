@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = os.path.join(HERE, "cases")
-VERSION = "0.2 lab"
+VERSION = "0.3 lab"
 FILES = ("evidence.db", "audit.jsonl", "observations.csv", "report.html")
 FIELDS = (("number", 40), ("title", 100), ("examiner", 80), ("location", 120), ("basis", 20), ("authority", 300), ("notes", 2000))
 BASIS = {"own": "The examiner owns the devices in scope", "permission": "Written permission from the owner"}
@@ -142,6 +142,14 @@ class Case:
             self.raw[key] = raw
             self.see("bt", key, "broadcast", now, data=raw)
 
+    def network(self, key, now, dbm, data):
+        """A Wi-Fi network: what it announces about its security when that changes, otherwise just its signal."""
+        if ("wifi", key) in self.scope:
+            sig = json.dumps(data, sort_keys=True)
+            new = self.raw.get("wifi " + key) != sig
+            self.raw["wifi " + key] = sig
+            self.see("wifi", key, "broadcast" if new else "signal", now, dbm, data if new else None)
+
     def presence(self, key, here, now, dbm):
         if ("bt", key) in self.scope and (key in self.here) != here:
             (self.here.add if here else self.here.discard)(key)
@@ -165,6 +173,7 @@ class Case:
             name = self.scope.pop((kind, key))
             self.here.discard(key)
             self.raw.pop(key, None)
+            self.raw.pop("wifi " + key, None)
             self.note("Device removed from scope", f"{name} ({key})")
 
     def seal(self):
@@ -200,7 +209,7 @@ class Case:
         i = self.info
         table = lambda head, body: "<table><tr>" + "".join(f"<th>{E(h)}</th>" for h in head) + "</tr>" + "".join("<tr>" + "".join(f"<td>{E(c)}</td>" for c in r) + "</tr>" for r in body) + "</table>"
         pairs = lambda d: '<table class="p">' + "".join(f"<tr><th>{E(k)}</th><td>{E(v)}</td></tr>" for k, v in d) + "</table>"
-        kind = {"bt": "Bluetooth", "tire": "Tire sensor", "radio": "Radio device"}
+        kind = {"bt": "Bluetooth", "tire": "Tire sensor", "radio": "Radio device", "wifi": "Wi-Fi network"}
         scope = self.q("SELECT name, kind, device_id, added_utc, removed_utc FROM scope ORDER BY id")
         seen = {(k, d): r for k, d, *r in self.q("SELECT kind, device_id, COUNT(*), MIN(utc), MAX(utc), MIN(rssi), MAX(rssi), SUM(event='arrived'), SUM(event='left') FROM observations GROUP BY kind, device_id")}
         found = []
@@ -208,6 +217,10 @@ class Case:
             r = seen.get((k, d))
             found.append((n, d, *(r[:3] if r else (0, "never heard", "")), f"{r[3]} to {r[4]}" if r and r[3] is not None else "–", f"{r[5]} / {r[6]}" if r and k == "bt" else "–"))
         tot = self.q("SELECT category, MAX(n), ROUND(AVG(n), 1), COUNT(*) FROM totals WHERE category != 'none' GROUP BY category ORDER BY 2 DESC")
+        nets = []
+        for key, data in self.q("SELECT device_id, data FROM observations WHERE id IN (SELECT MAX(id) FROM observations WHERE kind='wifi' AND event='broadcast' GROUP BY device_id)"):
+            d = json.loads(data)
+            nets += [(key, *f[:4], ", ".join(b + " GHz" for b in f[4])) for f in d["findings"]] or [(key, "–", "Nothing found", "From its broadcasts only", "–", "–")]
         breaks = [a for a in self.audit() if a["event"] in ("Recording interrupted", "Recording resumed", "Equipment problem")]
         return f"""<!DOCTYPE html><html lang="en"><meta charset="utf-8"><title>Case {E(i['number'])}</title><style>
 body{{font:15px/1.5 system-ui,sans-serif;max-width:960px;margin:40px auto;padding:0 20px;color:#1b1f23;background:#fff}}h1{{font-size:26px;margin:0}}h2{{font-size:18px;margin:32px 0 8px;border-bottom:2px solid #1b1f23;padding-bottom:4px}}
@@ -215,8 +228,9 @@ table{{border-collapse:collapse;width:100%;font-size:13px}}th,td{{text-align:lef
 <h1>Radio and Bluetooth observation report</h1><p>Case {E(i['number'])}{': ' + E(i['title']) if i.get('title') else ''}</p><p class="w"><b>Research tool.</b> {E(LIMITS[0])}</p>
 <h2>Case</h2>{pairs([('Case number', i['number']), ('Title', i.get('title') or '–'), ('Examiner', i['examiner']), ('Location', i.get('location') or '–'), ('Authority', BASIS[i['basis']]), ('Authority details', i.get('authority') or '–'), ('Opened (UTC)', i['opened']), ('Closed (UTC)', i.get('closed')), ('Notes', i.get('notes') or '–')])}
 <h2>Scope</h2><p>Only these devices were recorded one by one.</p>{table(('Name', 'Type', 'ID', 'Added (UTC)', 'Removed (UTC)'), [(n, kind[k], d, a, r) for n, k, d, a, r in scope])}
-<h2>Method</h2><p>The tool listened passively. It didn't connect to, unlock or send commands to any device. Bluetooth scanning can send ordinary scan requests, which ask nearby devices for their public details. Radio signals were decoded by rtl_433 and Bluetooth broadcasts came from BlueZ. For each device in scope it saved arrivals and departures, signal strength once a minute, each changed broadcast, and every decoded radio message. A Bluetooth device counts as gone after 90 seconds of silence.</p>
+<h2>Method</h2><p>The tool listened passively. It didn't connect to, unlock or send commands to any device. Bluetooth and Wi-Fi scanning can send ordinary scan requests, which ask nearby devices for their public details. Radio signals were decoded by rtl_433 and Bluetooth broadcasts came from BlueZ. For each device in scope it saved arrivals and departures, signal strength once a minute, each changed broadcast, every decoded radio message, and what each Wi-Fi network announced. A Bluetooth device counts as gone after 90 seconds of silence.</p>
 <h2>Observations</h2>{table(('Name', 'ID', 'Observations', 'First (UTC)', 'Last (UTC)', 'Signal, dBm or dB', 'Arrived / left'), found)}<p>Every observation is in evidence.db and observations.csv.</p>
+{'<h2>Wi-Fi security</h2><p>From what each network in scope announced. It shows how the network is set up, not how strong its password is.</p>' + table(('Network', 'Level', 'Finding', 'Evidence', 'Fix', 'Bands'), nets) if nets else ''}
 <h2>Everything heard, by type</h2><p>Devices counted each minute, including those in scope. The others weren't identified or saved one by one.</p>{table(('Type', 'Most at once', 'Average when heard', 'Minutes heard'), tot)}
 <h2>Interruptions and problems</h2>{table(('UTC', 'Event', 'Detail'), [(a['utc'], a['event'], a['detail']) for a in breaks]) if breaks else '<p>None logged.</p>'}
 <h2>Equipment and software</h2>{pairs(json.loads(i['equipment']).items())}

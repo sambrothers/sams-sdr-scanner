@@ -14,7 +14,7 @@ Options: --bands 315,433,915   which bands to visit (315, 345, 433, 915). Fewer 
          --no-radio    --no-bluetooth    --no-browser    --help
 """
 import argparse, collections, csv, hashlib, html, io, json, logging, logging.handlers, os, pty, re, shutil, signal, sqlite3, subprocess, sys, threading, time, traceback, urllib.error, urllib.parse, urllib.request, webbrowser
-import casefile, classify
+import casefile, classify, wifi
 try:
     from PIL import Image, ImageChops
 except ImportError:                      # only needed to judge how clean a photo's background is
@@ -33,6 +33,8 @@ lock = threading.RLock()
 start = time.time()
 radio = {"on": False, "error": "", "heard": 0}
 blue = {"on": False, "error": ""}
+air_wifi = {"on": False, "error": "", "adapter": ""}
+nets = {}                                # Wi-Fi networks: name -> {"seen", "dbm", "n", "aps": {access point: what it announces}}
 tires, bt = {}, {}                       # live only, kept in memory
 learn = {"tire": 0, "bt": 0}             # learning is open until this time
 count = {"tires": 0, "meters": 0, "other": 0}
@@ -53,7 +55,7 @@ try:
         mine = json.load(f)
 except (OSError, ValueError):
     mine = {"tire": {}, "bt": {}}
-OWN = ("tire", "bt", "radio")            # kinds of device you can mark as yours
+OWN = ("tire", "bt", "radio", "wifi")            # kinds of device you can mark as yours
 for k_ in OWN:
     mine.setdefault(k_, {})
 mine.setdefault("nest", {})              # your own Nest devices: the fixed ID each one announces -> its Bluetooth ID right now
@@ -729,28 +731,44 @@ def details():
         return
     for path, ifs in json.loads(r.stdout)["data"][0].items():
         d = ifs.get("org.bluez.Device1")
-        if not d:
+        if not d or blue.get("hci") and f"/{blue['hci']}/" not in path:
             continue
         with lock:
             x = bt.get(d["Address"]["data"])
             if x:
                 x["name"] = x["name"] or str((d.get("Name") or {}).get("data") or "")[:60]
+                raw = d
+                n = classify.nest_id(d)
+                if n:                            # scrambled with a new secret each start, and only used to spot one device showing up twice
+                    x["nid"] = hashlib.sha256(SALT + n.encode()).hexdigest()[:16]
+                x["kind"] = classify.nest_kind(d) or x.get("kind")
+                if x["kind"]:                    # Nest devices don't say what they are in every broadcast
+                    d = {**d, "ServiceData": {"data": {**((d.get("ServiceData") or {}).get("data") or {}), **x["kind"]}}}
                 x["group"], x["label"], x["maker"], x["sig"] = classify.classify(x["name"], d)
                 x["how"] = classify.how
-                x["clue"] = classify.clue(d) if x["group"] in ("unknown", "nest", "smart") else ""
-                # random addresses that start 01 in binary are swapped every few minutes for privacy
-                x["rot"] = (d.get("AddressType") or {}).get("data") == "random" and int(d["Address"]["data"][:2], 16) >> 6 == 1
+                x["clue"] = classify.clue(d) if x["group"] in ("unknown", "nest") or x["group"] == "smart" and x["how"] != "name" else ""
+                # random addresses are swapped every few minutes for privacy, except those that start 11 in binary
+                x["rot"] = (d.get("AddressType") or {}).get("data") == "random" and int(d["Address"]["data"][:2], 16) >> 6 != 3
+                rssi = (d.get("RSSI") or {}).get("data")
+                if x["dbm"] is None and isinstance(rssi, int) and time.time() - x["seen"] < 30:       # heard once, so its strength wasn't printed
+                    x["dbm"], x["n"] = rssi, max(1, x.get("n", 0))
+                x["unit"] = classify.unit(x["name"], x["maker"])
                 x["classic"] = bool((d.get("Class") or {}).get("data"))
                 if mine["bt"]:
-                    follow(d["Address"]["data"], classify.nest_id(d))
-                    follow_name(d["Address"]["data"])
+                    follow(d["Address"]["data"], n)
+                    if x["unit"]:
+                        follow(d["Address"]["data"], "name " + x["unit"])
+                    else:
+                        follow_name(d["Address"]["data"])
                 if d["Address"]["data"] in mine["bt"]:
-                    x["facts"] = facts(d, x)
-                    x["raw"] = {k: d[k]["data"] for k in ("Name", "Alias", "AddressType", "Class", "Appearance", "Icon", "Paired", "TxPower", "UUIDs", "ManufacturerData", "ServiceData") if k in d}
+                    rename(d["Address"]["data"])
+                    x["facts"] = facts(raw, x)
+                    x["raw"] = {k: raw[k]["data"] for k in ("Name", "Alias", "AddressType", "Class", "Appearance", "Icon", "Paired", "TxPower", "UUIDs", "ManufacturerData", "ServiceData") if k in raw}
 
 
 def follow(mac, nest):
-    """Keeps up with your own Nest devices when they change their Bluetooth ID. Other people's are never matched up."""
+    """Keeps up with your own Nest or MyQ devices when they change their Bluetooth ID, by the fixed ID they announce, or by a name
+    that belongs to one device ("name N704B"). Other people's are never matched up."""
     if not nest:
         return
     old = mine["nest"].get(nest)
@@ -763,7 +781,17 @@ def follow(mac, nest):
     if old not in mine["bt"] or now - bt[mac]["seen"] > 30 or now - was.get("seen", 0) < 30:
         return                                    # not yours, or the old ID is still in use
     mine["nest"][nest] = mac
-    move(old, mac, f"Matched by the fixed Nest ID it broadcasts, {nest}")
+    move(old, mac, f"Matched by its own broadcast name, {nest[5:]}. A name can be copied, so this isn't proof" if nest.startswith("name ") else f"Matched by the fixed Nest ID it broadcasts, {nest}")
+
+
+def rename(mac):
+    """A Nest device ticked before it said what it was is called Google Nest Device. Gives it its proper name, unless you chose one."""
+    name, t = mine["bt"][mac], headed(bt[mac], True)["title"]
+    if work["case"] or not re.fullmatch(r"Google Nest Device( \d+)?", name) or not re.fullmatch(r"Google Nest (?!Device).+", t):
+        return
+    used = set(mine["bt"].values())
+    mine["bt"][mac] = next(n for n in (t, *(f"{t} {i}" for i in range(2, 99))) if n not in used)
+    save()
 
 
 PRIVATE = ("phone", "watch", "tag", "computer", *classify.HIDDEN)      # never matched up or grouped by name
@@ -1147,11 +1175,27 @@ def on_blue(line):
         on_case("presence", mac, True, now, d["dbm"])
 
 
+def controller():
+    """The Bluetooth radio to use, as (hci0, its address). The computer's own rather than a USB one, so plugging in an adapter changes nothing."""
+    r = subprocess.run(["busctl", "--json=short", "call", "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects"], capture_output=True, text=True, timeout=15)
+    have = {p.rsplit("/", 1)[1]: i["org.bluez.Adapter1"]["Address"]["data"] for p, i in (json.loads(r.stdout)["data"][0].items() if not r.returncode else ()) if "org.bluez.Adapter1" in i}
+    if blue.get("wanted"):
+        return blue["wanted"], have.get(blue["wanted"], "")
+    return min(have.items(), key=lambda x: ("/usb" in os.path.realpath(f"/sys/class/bluetooth/{x[0]}"), x[0]), default=("", ""))
+
+
 def blue_loop():
     if not shutil.which("bluetoothctl"):
         blue["error"] = "bluetoothctl isn't installed."
         return
     while not stopping:
+        try:
+            blue["hci"], address = controller()
+        except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError):
+            blue["hci"], address = "", ""
+        if blue.get("wanted") and not address:
+            blue["error"] = f"There's no Bluetooth radio called {blue['wanted']}."
+            return
         a, b = pty.openpty()
         p = subprocess.Popen(["bluetoothctl"], stdin=b, stdout=b, stderr=b, start_new_session=True,
                              env={**os.environ, "TERM": "dumb", "LC_ALL": "C.UTF-8"})
@@ -1161,7 +1205,7 @@ def blue_loop():
         time.sleep(2)
         buf = b""
         try:
-            os.write(a, b"power on\nscan on\n")
+            os.write(a, (f"select {address}\n" if address else "").encode() + b"power on\nscan on\n")
             while True:
                 buf += os.read(a, 65536)
                 *lines, buf = re.split(rb"[\r\n]+", buf)
@@ -1189,7 +1233,7 @@ said = {}
 
 def watch():
     """Logs radio and Bluetooth trouble once, when it changes."""
-    for name, x in (("Radio", radio), ("Bluetooth", blue)):
+    for name, x in (("Radio", radio), ("Bluetooth", blue), ("Wi-Fi", air_wifi)):
         state = x["error"] or ("on" if x["on"] else "")
         if state and said.get(name) != state:
             said[name] = state
@@ -1222,6 +1266,9 @@ def tidy():
             for k, t in list(tires.items()):
                 if k not in mine["tire"] and now - t["seen"] > max(LEARN, live_keep()):
                     del tires[k]
+            for k, x in list(nets.items()):
+                if k not in mine["wifi"] and now - x["seen"] > live_keep():
+                    del nets[k]
             for k, x in list(air.items()):
                 if k not in mine["radio"] and now - x["seen"] > live_keep():
                     del air[k]
@@ -1348,12 +1395,12 @@ def erase(everything_too):
         c.execute("VACUUM")
     finally:
         c.close()
-    for x in (life, minutes, hits, last_tire, tires, bt, air):
+    for x in (life, minutes, hits, last_tire, tires, bt, air, nets):
         x.clear()
     count.update(tires=0, meters=0, other=0)
     if not everything_too:
         return
-    mine.update(tire={}, bt={}, radio={}, nest={})
+    mine.update(tire={}, bt={}, radio={}, wifi={}, nest={})
     found.clear()
     fixes.clear()
     wanted.clear()
@@ -1394,6 +1441,15 @@ def twins():
                     continue
                 if a[:14] == b[:14] or alone and (x is None or y is None or abs(x - y) <= 20):       # nearly the same ID, or the only pair with that name
                     out.update({a: b} if b in mine["bt"] else {b: a})
+    nests = collections.defaultdict(list)
+    for k, d in bt.items():
+        if d.get("nid") and (k in mine["bt"] or now - d["seen"] <= NEAR):       # other people's only while both are on the air
+            nests[d["nid"]].append(k)
+        if d.get("unit") and (k in mine["bt"] or now - d["seen"] <= CHANGED):
+            nests[d["unit"]].append(k)
+    for ks in nests.values():
+        ks.sort(key=lambda k: (k not in mine["bt"], not bt[k]["name"], -bt[k]["seen"]))
+        out.update({k: out.get(ks[0], ks[0]) for k in ks[1:] if k not in mine["bt"] and k not in out and k not in out.values()})
     for name, ks in swaps.items():
         ks = [k for k in ks if now - bt[k]["seen"] <= NEAR] or ks
         kept = [k for k in by[name][0] + by[name][1] if k not in out] if name in by else []
@@ -1418,7 +1474,46 @@ def headed(d, own, show=False):
     b, _ = classify.brand(d["name"], d["label"], d.get("maker", ""))
     t, code = classify.heading(d["name"] if own or show else classify.polite(d["name"]), d["label"], b, classify.model(d["name"], b))
     yours = fixes.get(fix_key(d.get("sig", ""), classify.model(d["name"], b)))
-    return {"title": yours or t, "how": "you" if yours else d.get("how", ""), "code": code if own or d["group"] != "watch" else ""}       # a band's number could identify whoever wears it
+    return {"title": yours or t, "how": "you" if yours else d.get("how", ""), "code": code if own or d["group"] not in ("watch", "vehicle") else ""}       # these numbers could identify whoever wears or drives it
+
+
+def wifi_code(x):
+    """'WPA2, 2.4 and 5 GHz, channels 6 and 36'"""
+    f = sorted({a["freq"] for a in x["aps"].values()})
+    ands = lambda v: " and ".join([", ".join(v[:-1]), v[-1]] if len(v) > 1 else v)
+    ch = list(dict.fromkeys(str(wifi.channel(a)) for a in f))
+    return f"{x['security']}, {ands(list(dict.fromkeys(wifi.band(a) for a in f)))} GHz, channel{'s' if len(ch) > 1 else ''} {ands(ch)}"
+
+
+def on_wifi(aps):
+    now = time.time()
+    with lock:
+        by = collections.defaultdict(list)
+        for a in aps:
+            by[a["ssid"] or "hidden " + a["bssid"]].append(a)
+        for k, v in by.items():
+            x = nets.setdefault(k, {"n": 0, "aps": {}})
+            for a in v:
+                x["aps"][a["bssid"]] = {**a, "at": now - a["ago"]}
+            x["aps"] = {b: a for b, a in x["aps"].items() if now - a["at"] < 600}
+            name, level = min((wifi.security(a) for a in x["aps"].values()), key=lambda t: t[1])      # as strong as its weakest part
+            x.update(seen=now - min(a["ago"] for a in v), dbm=max((a["dbm"] for a in v if a["dbm"] is not None), default=None), n=x["n"] + 1, security=name, level=level)
+            if k in mine["wifi"]:
+                x["finds"] = wifi.findings(x["aps"].values())
+                on_case("network", k, now, x["dbm"], {"network": k, "security": name, "findings": x["finds"],
+                        "access_points": sorted(({f: a[f] for f in ("bssid", "freq", "privacy", "wps", "locked", "rsn", "wpa")} for a in x["aps"].values()), key=lambda a: a["bssid"])})
+
+
+def wifi_loop(wanted):
+    while not stopping:
+        name = wifi.pick(wanted)
+        aps, err = wifi.scan(name) if name else ([], f"There's no Wi-Fi adapter called {wanted}." if wanted else "No Wi-Fi adapter found.")
+        air_wifi.update(on=not err, error=err, adapter=name)
+        on_wifi(aps)
+        for _ in range(45):
+            if stopping:
+                return
+            time.sleep(1)
 
 
 def everything(now, hold=None):
@@ -1448,6 +1543,13 @@ def everything(now, hold=None):
         if hold and k in mine["tire"] or now - t["seen"] <= (hold or 300):
             out.append({"group": "tire", "label": "Tire sensor", "title": "Tire Sensor", "code": "", "name": mine["tire"].get(k, ""), "psi": t["psi"], "seen": t["seen"], "mine": k in mine["tire"], "tk": ticket("tire", k),
                         "temp": t["temp"], "band": t["band"], "snr": t["snr"], "info": t["info"], "n": t["n"], **look("", "Tire sensor", "", "tire")})
+    for k, x in nets.items():
+        own = k in mine["wifi"]
+        if now - x["seen"] > (hold or 300) and not (hold and own) or classify.POLICE.search(k):
+            continue
+        out.append({"group": "wifi", "label": "Wi-Fi network", "title": "Hidden network" if k.startswith("hidden ") else k if own or prefs["names"] and hold else classify.polite(k), "code": wifi_code(x), "how": "wifi",
+                    "name": mine["wifi"].get(k, "") if mine["wifi"].get(k) != k else "", "n": x["n"], "seen": x["seen"], "dbm": x["dbm"], "mine": own, "kd": "wifi", "tk": ticket("wifi", k), "band": "", "info": "",
+                    "level": x["level"], **look("", "Wi-Fi network", "", "personal")})
     for k, x in air.items():
         if now - x["seen"] > (hold or 300) and not (hold and k in mine["radio"]):
             continue
@@ -1520,7 +1622,9 @@ def snapshot():
                "life": life, "prefs": prefs, "all": everything(now, live_keep()), "bands": bands_on,
                "others": sum(k not in mine["bt"] for k in near),
                "tires": [{"key": k, "name": n, **tires.get(k, {})} for k, n in mine["tire"].items()],
-               "radios": [{"key": k, "name": n, **air.get(k, {"group": "meter" if k.startswith("meter:") else "radio"})} for k, n in mine["radio"].items()],
+               "radios": [{"key": k, "name": n, **air.get(k, {"group": "meter" if k.startswith("meter:") else "radio"})} for k, n in mine["radio"].items()]
+                         + [{"key": k, "kd": "wifi", "name": n, "group": "wifi", "label": "Wi-Fi network" + (": " + wifi_code(nets[k]) if k in nets else ""), "seen": nets.get(k, {}).get("seen", 0), "finds": nets.get(k, {}).get("finds") or (wifi.findings(nets[k]["aps"].values()) if k in nets else None)} for k, n in mine["wifi"].items()],
+               "wifi": air_wifi,
                "pics": {"logos": len(logo_names), "judge": bool(Image), "found": sum("neat" in v or "mine" in v for k, v in products.items() if not k.startswith("logo:")), "stamp": pics_changed(), "resting": max(0, resting["until"] - now), **image_job}, "log": {"level": prefs["log"], "errors": trouble_count["error"], "warnings": trouble_count["warning"]}, "pages": {"found": sum(bool(v["url"]) for v in found.values()), "left": len(wanted) if prefs["pages"] else 0}, "credits": {k: v for k, v in products.items() if "title" in v},
                "bt": [{"key": k, "name": n, "group": bt.get(k, {}).get("group") or "unknown", "photo": os.path.basename(photo_path("bt", k)) if os.path.exists(photo_path("bt", k)) else "",
                        **look(bt.get(k, {}).get("name") or n, bt.get(k, {}).get("label", ""), bt.get(k, {}).get("maker", ""), bt.get(k, {}).get("group") or "unknown", n), "dbm": bt.get(k, {}).get("dbm"), "seen": bt.get(k, {}).get("seen", 0),
@@ -1716,7 +1820,7 @@ class Web(BaseHTTPRequestHandler):
                         pick = {(str(k), str(d)): mine[k][d] for k, d in q["scope"] if k in OWN and d in mine[k]}      # only devices marked as yours
                         work["case"] = casefile.create(q, pick, bands_on)
                         work["error"] = ""
-                        for name, x in (("Radio", radio), ("Bluetooth", blue)):
+                        for name, x in (("Radio", radio), ("Bluetooth", blue), ("Wi-Fi", air_wifi)):
                             on_case("note", "Equipment problem" if x["error"] else "Equipment ready" if x["on"] else "Equipment starting", f"{name}: {x['error'] or ('listening' if x['on'] else 'not listening yet')}")
                         for k, d in bt.items():
                             if time.time() - d["seen"] <= NEAR:
@@ -1746,7 +1850,7 @@ class Web(BaseHTTPRequestHandler):
                     erase(q["what"] == "all")
                 return self.reply(b"{}")
             assert kind in OWN
-            heard = {"tire": tires, "bt": bt, "radio": air}[kind]
+            heard = {"tire": tires, "bt": bt, "radio": air, "wifi": nets}[kind]
             if do == "claim" and not prefs["warned_own"]:
                 raise ValueError                              # the ownership warning has to be accepted first
             if do == "nearest":                               # phones all look alike, so only the one held next to the antenna can be checked
@@ -1766,7 +1870,7 @@ class Web(BaseHTTPRequestHandler):
             elif kind == "radio" and do == "claim" and q["key"].startswith("meter:") and q["key"] not in mine["radio"]:
                 raise ValueError
             with lock:
-                if do == "learn" and kind != "radio":
+                if do == "learn" and kind in ("tire", "bt"):
                     learn[kind] = time.time() + LEARN if q.get("on") else 0
                 elif do == "claim" and (q["key"] in heard or q["key"] in mine[kind]):
                     name = first = str(q["name"]).strip()[:40] or "Unnamed"
@@ -1824,6 +1928,9 @@ def options():
     p.add_argument("--bands", default="315,433,915", metavar="LIST", help="radio bands to visit: any of 315,345,433,915 (normally 315,433,915)")
     p.add_argument("--no-radio", action="store_true", help="Bluetooth only")
     p.add_argument("--no-bluetooth", action="store_true", help="radio only")
+    p.add_argument("--no-wifi", action="store_true", help="leave Wi-Fi out")
+    p.add_argument("--wifi", default="", metavar="NAME", help="the Wi-Fi adapter to scan with, such as wlan1 (normally a spare one)")
+    p.add_argument("--bluetooth", default="", metavar="NAME", help="the Bluetooth radio to use, such as hci1 (normally the built-in one)")
     p.add_argument("--no-browser", action="store_true", help="don't open the page automatically")
     a = p.parse_args()
     if a.port is not None and not 1024 <= a.port <= 65535:
@@ -1885,6 +1992,7 @@ def main():
         if old[0]:
             log("INSERT INTO recordings(name, start, planned, stop) VALUES(?,?,?,?)", ("First run", old[0] * 60, old[1] * 60 + 59, old[1] * 60 + 59))
     rec_resume()
+    blue["wanted"] = a.bluetooth
     if a.no_radio:
         radio["error"] = "Radio is switched off for this run."
     else:
@@ -1894,6 +2002,10 @@ def main():
     else:
         threading.Thread(target=blue_loop, daemon=True).start()
         threading.Thread(target=detail_loop, daemon=True).start()
+    if a.no_wifi or not (shutil.which("iw") and shutil.which("nmcli")):
+        air_wifi["error"] = "Wi-Fi is switched off for this run." if a.no_wifi else "Wi-Fi needs iw and NetworkManager."
+    else:
+        threading.Thread(target=wifi_loop, args=(a.wifi,), daemon=True).start()
     threading.Thread(target=tidy, daemon=True).start()
     threading.Thread(target=image_loop, daemon=True).start()
     threading.Thread(target=page_loop, daemon=True).start()
