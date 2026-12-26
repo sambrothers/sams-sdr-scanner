@@ -39,6 +39,7 @@ count = {"tires": 0, "meters": 0, "other": 0}
 life = []                                # kinds of things ever heard
 air = {}                                 # other radio signals, kept in memory for AIR seconds
 AIR = 60 * 60                            # how long things stay on screen
+HOP = 20                 # seconds on each radio band
 BANDS = {"315": "315M", "345": "345M", "433": "433.92M", "915": "915M"}
 minutes = collections.deque(maxlen=180)  # [minute, bluetooth count, tire signals, {kind: count}]
 hits = collections.deque(maxlen=20000)   # (time, band) of each radio signal, for the last hour
@@ -1079,9 +1080,9 @@ def radio_loop(bands):
     if not shutil.which("rtl_433"):
         radio["error"] = "rtl_433 isn't installed."
         return
-    f = [x for b in bands for x in ("-f", BANDS[b])] + (["-H", "20"] if len(bands) > 1 else []) + (["-s", "1024k"] if "915" in bands else [])
+    f = [x for b in bands for x in ("-f", BANDS[b])] + (["-H", str(HOP)] if len(bands) > 1 else []) + (["-s", "1024k"] if "915" in bands else [])
     while not stopping:
-        p = subprocess.Popen(["rtl_433", "-d", "0", *f, "-M", "level", "-F", "json", "-F", "log"], text=True,
+        p = subprocess.Popen(["rtl_433", "-d", "0", *f, "-v", "-M", "level", "-F", "json", "-F", "log"], text=True,
                              errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         procs.append(p)
         tail = collections.deque(maxlen=12)
@@ -1092,6 +1093,11 @@ def radio_loop(bands):
             try:
                 r = json.loads(line)
             except ValueError:
+                m = re.search(r"Tuned to ([\d.]+) ?MHz", line)
+                if m:                            # it says so each time it switches bands
+                    radio["tune"] = (min(BANDS, key=lambda b: abs(int(b) - float(m[1]))), time.time())
+                elif "Registered" not in line:
+                    tail.append(line)
                 continue
             if isinstance(r, dict) and "model" in r:
                 on_radio(r)
@@ -1099,7 +1105,7 @@ def radio_loop(bands):
         p.wait()
         procs.remove(p)
         why = " ".join(tail).lower()
-        radio.update(on=False, error="Another program is using the radio. Close Gqrx or the plane map." if "busy" in why or "claim" in why
+        radio.update(on=False, tune=None, error="Another program is using the radio. Close Gqrx or the plane map." if "busy" in why or "claim" in why
                      else "The radio isn't responding. Unplug the dongle, wait 5 seconds and plug it back in.")
         for _ in range(15):
             if stopping:
@@ -1464,7 +1470,8 @@ def needle():
             if not top or d["dbm"] > top[0]:
                 hide = d.get("group") in classify.HIDDEN and k not in mine["bt"]
                 top = (d["dbm"], "Personal Device" if hide else mine["bt"].get(k) or (headed(d, False)["title"] if d.get("label") else "Unknown Bluetooth Device"))
-        return {"top": top, "own": own, "hit": [now - hits[-1][0], hits[-1][1]] if hits else None}
+        return {"top": top, "own": own, "hit": [now - hits[-1][0], hits[-1][1]] if hits else None,
+                "tune": [radio["tune"][0], now - radio["tune"][1], HOP] if radio.get("tune") else None}
 
 
 # Kinds that were sorted differently before: old label -> new category and label (None: drop it)
