@@ -153,9 +153,9 @@ def nest_id(d):
     return ""
 
 
-SHORT = {"Nest Protect smoke alarm": "Nest Protect", "Garage door opener": "Garage Opener", "HomeKit garage door": "HomeKit Garage Opener", "Unknown Bluetooth": "Unknown Bluetooth Device", "LaMetric clock": "LaMetric Time Clock"}
+SHORT = {"Nest Protect smoke alarm": "Nest Protect", "HomeKit garage door": "HomeKit Garage Door Opener", "Unknown Bluetooth": "Unknown Bluetooth Device", "LaMetric clock": "LaMetric Time Clock"}
 SMALL = {"or", "and", "of", "a"}
-FILLER = {"webos", "tv", "myq", "ble", "le", "smart", "device", "ihoment", "gvh", "gv"}       # words in broadcast names that say nothing extra
+FILLER = {"webos", "tv", "ble", "le", "smart", "device", "ihoment", "gvh", "gv"}       # words in broadcast names that say nothing extra
 
 
 def tv(brand_name, model_name):
@@ -207,7 +207,12 @@ POLICE = re.compile(r"\baxon\b|\btaser\b|motorola solutions|watchguard video|dig
 HIDDEN = ("health", "police")            # kinds of other people's devices that are never described
 
 
+how = ""          # what the last guess was based on: "code" (a standard code it broadcasts), "name", "service", "maker" or nothing
+
+
 def guess(name, d):
+    global how
+    how = "code"
     get = lambda k: (d.get(k) or {}).get("data")
     man = {int(k): (v or {}).get("data") or [] for k, v in (get("ManufacturerData") or {}).items()}
     maker = next((real_maker(k) for k in man if real_maker(k)), "") or next((LOOKUP["services"][c] for c in codes(d) if c in LOOKUP["services"]), "")
@@ -220,6 +225,7 @@ def guess(name, d):
         return *known, "Google"
     for g, label, pat in NAMES:
         if name and pat.search(name):
+            how = "name"
             return g, label, maker
     look = get("Appearance")
     if isinstance(look, int) and look >> 6:
@@ -235,10 +241,12 @@ def guess(name, d):
     if len(hap) > 10 and hap[0] == 6 and hap[9] | hap[10] << 8 in HOMEKIT:
         return *HOMEKIT[hap[9] | hap[10] << 8], maker if maker != "Apple" else ""
     if 0x004C in man:
+        how = "service"
         return (*APPLE.get((man[0x004C] or [0])[0], ("phone", "Apple device")), "Apple")
     ids = " ".join([*(get("UUIDs") or []), *(get("ServiceData") or {})]).lower()
     for code, g, label in SERVICES:
         if "0000" + code + "-" in ids:
+            how = "service"
             return g, label, maker
     icon = str(get("Icon") or "")
     for key, g, label in ICONS:
@@ -246,7 +254,9 @@ def guess(name, d):
             return g, label, maker
     for g, label, pat in MAKERS:
         if maker and pat.search(maker):
+            how = "maker"
             return g, label, maker
+    how = "maker" if maker else ""
     return "unknown", (maker + " device") if maker else "Unknown Bluetooth", maker
 
 

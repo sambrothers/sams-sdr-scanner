@@ -430,6 +430,7 @@ def keep_link(kind, key, name, url, source):
 
 
 def load_links():
+    fixes.update(rows("SELECT key, title FROM names"))
     for kind, key, name, url, source, at in rows("SELECT * FROM links"):
         found[kind, key] = {"name": name, "url": url, "source": source, "at": at}
     old = mine.pop("web", None)                  # links from before they were kept in the database
@@ -734,6 +735,7 @@ def details():
             if x:
                 x["name"] = x["name"] or str((d.get("Name") or {}).get("data") or "")[:60]
                 x["group"], x["label"], x["maker"], x["sig"] = classify.classify(x["name"], d)
+                x["how"] = classify.how
                 x["clue"] = classify.clue(d) if x["group"] in ("unknown", "nest", "smart") else ""
                 # random addresses that start 01 in binary are swapped every few minutes for privacy
                 x["rot"] = (d.get("AddressType") or {}).get("data") == "random" and int(d["Address"]["data"][:2], 16) >> 6 == 1
@@ -837,6 +839,7 @@ def db(temp=False, create=False):
     c.execute("CREATE TABLE IF NOT EXISTS life_list(kind TEXT, label TEXT, first_day TEXT, most INTEGER, PRIMARY KEY(kind, label))")
     c.execute("CREATE TABLE IF NOT EXISTS day_kinds(day TEXT, kind TEXT, label TEXT, maker TEXT, model TEXT, most INTEGER, PRIMARY KEY(day, kind, label, maker, model))")
     c.execute("CREATE TABLE IF NOT EXISTS links(kind TEXT, key TEXT, name TEXT, url TEXT, source TEXT, at REAL, PRIMARY KEY(kind, key))")
+    c.execute("CREATE TABLE IF NOT EXISTS names(key TEXT PRIMARY KEY, title TEXT, at REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS types(minute INTEGER, kind TEXT, n INTEGER)")
     c.execute("CREATE TABLE IF NOT EXISTS counts(minute INTEGER, bluetooth INTEGER, tire_signals INTEGER)")
     return c
@@ -1334,7 +1337,7 @@ def erase(everything_too):
     try:
         c.execute("PRAGMA secure_delete=ON")       # overwrite the old data, don't just forget where it was
         with c:
-            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_radio", "my_bluetooth", "life_list", "day_kinds", *(("links",) if everything_too else ())):
+            for t in ("recordings", "counts", "types", "my_signal", "my_tires", "my_radio", "my_bluetooth", "life_list", "day_kinds", *(("links", "names") if everything_too else ())):
                 c.execute(f"DELETE FROM {t}")
         c.execute("VACUUM")
     finally:
@@ -1346,6 +1349,7 @@ def erase(everything_too):
         return
     mine.update(tire={}, bt={}, radio={}, nest={})
     found.clear()
+    fixes.clear()
     wanted.clear()
     learn.update(tire=0, bt=0)
     prefs.update({k: FRESH.get(k, False) for k in prefs})
@@ -1395,11 +1399,20 @@ def twins():
     return out
 
 
+fixes = {}                               # names you corrected: kind of device (and model) -> what to call it. Kept in the database
+
+
+def fix_key(sig, model):
+    """A kind of device, never a single one: serial numbers in sig are wildcards."""
+    return f"{sig}|{model}".lower() if model else sig
+
+
 def headed(d, own, show=False):
-    """What a Bluetooth device is, and its model or ID."""
+    """What a Bluetooth device is, its model or ID, and how that's known."""
     b, _ = classify.brand(d["name"], d["label"], d.get("maker", ""))
     t, code = classify.heading(d["name"] if own or show else classify.polite(d["name"]), d["label"], b, classify.model(d["name"], b))
-    return {"title": t, "code": code if own or d["group"] != "watch" else ""}       # a band's number could identify whoever wears it
+    yours = fixes.get(fix_key(d.get("sig", ""), classify.model(d["name"], b)))
+    return {"title": yours or t, "how": "you" if yours else d.get("how", ""), "code": code if own or d["group"] != "watch" else ""}       # a band's number could identify whoever wears it
 
 
 def everything(now, hold=None):
@@ -1409,6 +1422,7 @@ def everything(now, hold=None):
         if hold and k in mine["bt"] and d["seen"] or now - d["seen"] <= (hold or NEAR) and (now - d["seen"] <= CHANGED or not d.get("rot") or k in mine["bt"]):
             if not d.get("group"):
                 d["group"], d["label"], d["maker"], d["sig"] = classify.classify(d["name"], {})
+                d["how"] = classify.how
             own = k in mine["bt"]
             if d["group"] in classify.HIDDEN and not own:     # other people's health and police equipment is none of our business
                 out.append({"group": "personal", "label": "Personal device", "name": "", "title": "Personal Device", "code": "", "dbm": d["dbm"], "seen": d["seen"], "mine": False, "maker": "", "rot": False, "n": d.get("n", 0)})
@@ -1659,7 +1673,15 @@ class Web(BaseHTTPRequestHandler):
                         raise ValueError
                     if not any(d.get("sig") == sig for d in bt.values()):
                         raise ValueError
-                    classify.assign(sig, str(q.get("title") or "").strip()[:40])
+                    if q.get("title") is not None:
+                        classify.assign(sig, str(q["title"]).strip()[:40])
+                    if q.get("name") is not None:
+                        key, name = fix_key(sig, str(q.get("model") or "")[:40]), " ".join(str(q["name"]).split())[:60]
+                        fixes.pop(key, None)
+                        log("DELETE FROM names WHERE key=?", (key,))
+                        if name:
+                            fixes[key] = name
+                            log("INSERT INTO names VALUES(?,?,?)", (key, name, time.time()))
                     for d in bt.values():
                         if d.get("sig") == sig:
                             d["group"] = None

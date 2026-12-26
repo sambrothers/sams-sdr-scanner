@@ -102,6 +102,7 @@ It hasn't been validated for casework. Confirm important findings with a second,
 - Full details and history are kept only for devices you tick as **Mine**. Collecting this about devices that don't belong to you may be illegal, so only tick what you own or have permission to test.
 - Logos and product photos are **off** until you turn them on. When on, the names of makers and products near you are sent to jsDelivr, Icecat, Wikimedia Commons and some makers' own sites. A list of Bluetooth companies is also downloaded from GitHub once a week.
 - **Find product pages automatically** is also off until you turn it on. Each new product or maker is looked up once with DuckDuckGo, and the page is saved in the database for next time.
+- Each device says how it was identified: **confirmed** by a standard code it broadcasts, **likely** from its name or broadcast, or a **guess** from its maker. Broadcasts can be faked, so even confirmed isn't proof. Choose **Fix** to correct a name. That's saved for that kind of device, never with an ID.
 - Maker and product names are links. Nothing is sent until you click one. Then that website sees your internet address. DuckDuckGo, which finds many of the product pages, sees the product's name too.
 - **Erase data** clears the logs or everything, except cases. Those stay in the `cases` folder until you delete it.
 
